@@ -32,6 +32,17 @@ pub const BITMAP_BYTES: usize = SYMBOL_CNT / 8;
 /// Total byte size of a flat table (`1 + 128 = 129`).
 pub const FLAT_TABLE_SIZE: usize = 1 + SYMBOL_CNT / 2;
 
+/// Symbols decoded per bit string between refills (`5 * 11 = 55 <= 56` bits).
+const SYMBOLS_PER_REFILL: usize = 5;
+/// Symbols written per full 12-way round (`5 * 12 = 60`).
+const ROUND_SIZE: usize = SYMBOLS_PER_REFILL * PAYLOAD_SPLIT;
+/// Maximum bytes a bit-string cursor advances on a 5-symbol refill (`(7 + 55) >> 3 = 7`).
+const MAX_REFILL_ADVANCE: usize = 7;
+/// Bit-63 sentinel marker: `leading_zeros(bits)` equals bits consumed since `p`.
+const MARKER: u64 = 1u64 << 63;
+/// Index mask for 11-bit direct lookup.
+const TABLE_MASK: u64 = (TABLE_SIZE - 1) as u64;
+
 /// Reusable 11-bit direct Huffman lookup table (`entry = (symbol << 8) | code_len`).
 #[derive(Clone, Debug)]
 #[repr(C, align(64))]
@@ -280,6 +291,196 @@ pub fn decode_scalar(out: &mut [u8], src: &[u8], table: &mut DecodeTable) -> Res
     decode_streams_scalar(out, &src[table_bytes..], table)
 }
 
+#[inline(always)]
+fn load_u64_le(bytes: &[u8], off: usize) -> u64 {
+    let arr: [u8; 8] = bytes[off..off + 8].try_into().unwrap();
+    u64::from_le_bytes(arr)
+}
+
+#[inline]
+fn load_checked_u64(bytes: &[u8], off: usize) -> u64 {
+    if bytes.len().saturating_sub(off) >= 8 {
+        return load_u64_le(bytes, off);
+    }
+    let mut buf = [0u8; 8];
+    if off < bytes.len() {
+        let rem = bytes.len() - off;
+        buf[..rem].copy_from_slice(&bytes[off..]);
+    }
+    u64::from_le_bytes(buf)
+}
+
+#[inline(never)]
+fn decode_rounds_interleaved(
+    out: &mut [u8],
+    mut out_pos: usize,
+    rounds: usize,
+    payload: &[u8],
+    entries: &[u16; TABLE_SIZE],
+    p: &mut [usize; PAYLOAD_SPLIT],
+    bits: &mut [u64; PAYLOAD_SPLIT],
+) -> usize {
+    for _ in 0..rounds {
+        out_pos -= ROUND_SIZE;
+        let chunk: &mut [u8; ROUND_SIZE] = (&mut out[out_pos..out_pos + ROUND_SIZE])
+            .try_into()
+            .unwrap();
+        // Walk the 12 bit strings in 3 independent groups of 4 so only 4 bit-buffers
+        // remain live in registers at once while OOO execution overlaps consecutive groups.
+        for g in [0usize, 4, 8] {
+            let mut b0 = bits[g];
+            let mut b1 = bits[g + 1];
+            let mut b2 = bits[g + 2];
+            let mut b3 = bits[g + 3];
+
+            for r in 0..SYMBOLS_PER_REFILL {
+                let base = ROUND_SIZE - 1 - (r * PAYLOAD_SPLIT + g);
+                let e0 = entries[(b0 & TABLE_MASK) as usize];
+                let e1 = entries[(b1 & TABLE_MASK) as usize];
+                let e2 = entries[(b2 & TABLE_MASK) as usize];
+                let e3 = entries[(b3 & TABLE_MASK) as usize];
+
+                b0 >>= e0 & 0x0F;
+                b1 >>= e1 & 0x0F;
+                b2 >>= e2 & 0x0F;
+                b3 >>= e3 & 0x0F;
+
+                chunk[base] = (e0 >> 8) as u8;
+                chunk[base - 1] = (e1 >> 8) as u8;
+                chunk[base - 2] = (e2 >> 8) as u8;
+                chunk[base - 3] = (e3 >> 8) as u8;
+            }
+
+            let lz0 = b0.leading_zeros() as usize;
+            let lz1 = b1.leading_zeros() as usize;
+            let lz2 = b2.leading_zeros() as usize;
+            let lz3 = b3.leading_zeros() as usize;
+
+            let p0 = p[g] + (lz0 >> 3);
+            let p1 = p[g + 1] + (lz1 >> 3);
+            let p2 = p[g + 2] + (lz2 >> 3);
+            let p3 = p[g + 3] + (lz3 >> 3);
+
+            p[g] = p0;
+            p[g + 1] = p1;
+            p[g + 2] = p2;
+            p[g + 3] = p3;
+
+            bits[g] = (load_u64_le(payload, p0) | MARKER) >> (lz0 & 7);
+            bits[g + 1] = (load_u64_le(payload, p1) | MARKER) >> (lz1 & 7);
+            bits[g + 2] = (load_u64_le(payload, p2) | MARKER) >> (lz2 & 7);
+            bits[g + 3] = (load_u64_le(payload, p3) | MARKER) >> (lz3 & 7);
+        }
+    }
+    out_pos
+}
+
+/// Fast 12-way interleaved 64-bit Huffman bit-string decoder with checked scalar tail.
+///
+/// Semantically identical to [`decode_streams_scalar`], never reads outside `payload`
+/// or writes outside `out`, and enforces exact consumption of every bit string.
+pub fn decode_streams_fast(
+    out: &mut [u8],
+    payload: &[u8],
+    table: &DecodeTable,
+) -> Result<(), Error> {
+    if payload.len() < SIZE_FIELDS {
+        return Err(Error::Corrupt(CorruptKind::InvalidHuffmanStream));
+    }
+    let fields_start = payload.len() - SIZE_FIELDS;
+    let fields = &payload[fields_start..];
+
+    let mut p = [0usize; PAYLOAD_SPLIT];
+    let mut bits = [0u64; PAYLOAD_SPLIT];
+    let mut string_end = [0usize; PAYLOAD_SPLIT];
+    let mut at = 0usize;
+    for k in 0..PAYLOAD_SPLIT {
+        p[k] = at;
+        bits[k] = load_checked_u64(payload, at) | MARKER;
+        if k + 1 < PAYLOAD_SPLIT {
+            let sz = u16::from_le_bytes([fields[2 * k], fields[2 * k + 1]]) as usize;
+            if sz > fields_start - at {
+                return Err(Error::Corrupt(CorruptKind::InvalidHuffmanStream));
+            }
+            at += sz;
+            string_end[k] = at;
+        } else {
+            string_end[k] = fields_start;
+        }
+    }
+
+    let n = out.len();
+    let mut out_pos = n;
+    let payload_len = payload.len();
+
+    // Run whole 60-symbol rounds while every reader is guaranteed to stay within
+    // `payload_len - 8` after `rounds * MAX_REFILL_ADVANCE` advance.
+    loop {
+        let mut rounds = out_pos / ROUND_SIZE;
+        if rounds == 0 {
+            break;
+        }
+        for &pk in &p {
+            let avail = payload_len - pk;
+            let max_r = if avail >= 8 {
+                (avail - 8) / MAX_REFILL_ADVANCE
+            } else {
+                0
+            };
+            if max_r < rounds {
+                rounds = max_r;
+            }
+        }
+        if rounds == 0 {
+            break;
+        }
+        out_pos = decode_rounds_interleaved(
+            out,
+            out_pos,
+            rounds,
+            payload,
+            &table.entries,
+            &mut p,
+            &mut bits,
+        );
+    }
+
+    // Checked scalar tail for remaining symbols.
+    let entries = &table.entries;
+    for j in (n - out_pos)..n {
+        let k = j % PAYLOAD_SPLIT;
+        let e = entries[(bits[k] & TABLE_MASK) as usize];
+        bits[k] >>= e & 0x0F;
+        out[n - 1 - j] = (e >> 8) as u8;
+        let lz = bits[k].leading_zeros() as usize;
+        p[k] += lz >> 3;
+        if p[k] > payload_len {
+            return Err(Error::Corrupt(CorruptKind::InvalidHuffmanStream));
+        }
+        bits[k] = (load_checked_u64(payload, p[k]) | MARKER) >> (lz & 7);
+    }
+
+    // Every bit string must be consumed exactly (partly used last byte counts as used).
+    for k in 0..PAYLOAD_SPLIT {
+        let consumed = p[k] + usize::from(bits[k].leading_zeros() != 0);
+        if consumed != string_end[k] {
+            return Err(Error::Corrupt(CorruptKind::InvalidHuffmanStream));
+        }
+    }
+    Ok(())
+}
+
+/// Decode a complete Huffman-coded stream into `out` using the 12-way interleaved fast path.
+///
+/// Precondition: `!out.is_empty()`.
+pub fn decode_fast(out: &mut [u8], src: &[u8], table: &mut DecodeTable) -> Result<(), Error> {
+    debug_assert!(!out.is_empty());
+    let mut lengths = [0u8; SYMBOL_CNT];
+    let table_bytes = read_table(src, &mut lengths)?;
+    build_table_scalar(&lengths, table)?;
+    decode_streams_fast(out, &src[table_bytes..], table)
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::{vec, vec::Vec};
@@ -396,5 +597,119 @@ mod tests {
             decode_scalar(&mut out, &payload, &mut tbl),
             Err(Error::Corrupt(CorruptKind::InvalidHuffmanStream))
         );
+        assert_eq!(
+            decode_fast(&mut out, &payload, &mut tbl),
+            Err(Error::Corrupt(CorruptKind::InvalidHuffmanStream))
+        );
+    }
+
+    #[test]
+    fn fast_interleaved_matches_scalar_oracle_across_sizes_and_codes() {
+        // Test variable-length canonical codes (1..=11 bits) across sizes 1..=360
+        // covering tail-only (<60), exact multiples of 60, multi-batch refills, and edge tails.
+        let mut lengths = [0u8; SYMBOL_CNT];
+        // Build a complete canonical tree with lengths 1, 2, 3, ..., 10, 11, 11:
+        // Kraft sum = 2^10 + 2^9 + ... + 2^1 + 1 + 1 = 2048.
+        let syms: [u8; 12] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        for i in 0..11 {
+            lengths[syms[i] as usize] = (i + 1) as u8;
+        }
+        lengths[syms[11] as usize] = 11;
+
+        let mut tbl = DecodeTable::new();
+        build_table_scalar(&lengths, &mut tbl).unwrap();
+
+        // Compute canonical MSB-first codewords matching build_table_scalar.
+        let mut code_of = [(0u16, 0u8); SYMBOL_CNT];
+        let mut c = 0u16;
+        for l in 1..=MAX_CODE_LEN {
+            for (sym, &sl) in lengths.iter().enumerate() {
+                if sl as usize == l {
+                    code_of[sym] = (c, l as u8);
+                    c += 1;
+                }
+            }
+            c <<= 1;
+        }
+
+        // Encode helper producing payload (12 bit strings + 11 u16 sizes)
+        let encode_payload = |plain: &[u8]| -> Vec<u8> {
+            let m = plain.len();
+            let mut out = Vec::new();
+            let mut sizes = Vec::new();
+            for k in 0..PAYLOAD_SPLIT {
+                let mut stream = Vec::new();
+                let mut cur = 0u8;
+                let mut bit_in_byte = 0u8;
+                let mut j = k;
+                while j < m {
+                    let sym = plain[m - 1 - j] as usize;
+                    let (code, clen) = code_of[sym];
+                    for b in (0..clen).rev() {
+                        if ((code >> b) & 1) != 0 {
+                            cur |= 1u8 << bit_in_byte;
+                        }
+                        bit_in_byte += 1;
+                        if bit_in_byte == 8 {
+                            stream.push(cur);
+                            cur = 0;
+                            bit_in_byte = 0;
+                        }
+                    }
+                    j += PAYLOAD_SPLIT;
+                }
+                if bit_in_byte > 0 {
+                    stream.push(cur);
+                }
+                if k + 1 < PAYLOAD_SPLIT {
+                    sizes.extend_from_slice(&(stream.len() as u16).to_le_bytes());
+                }
+                out.extend_from_slice(&stream);
+            }
+            out.extend_from_slice(&sizes);
+            out
+        };
+
+        let mut seed = 0xCAFE_BABEu32;
+        for &n in &[1usize, 5, 11, 12, 13, 59, 60, 61, 119, 120, 121, 359, 360, 1024] {
+            let mut plain = Vec::with_capacity(n);
+            for _ in 0..n {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Bias toward shorter codes while still hitting length-11 symbols.
+                let idx = ((seed >> 24) as usize) % syms.len();
+                plain.push(syms[idx]);
+            }
+            let payload = encode_payload(&plain);
+            let mut out_scalar = vec![0xAAu8; n];
+            let mut out_fast = vec![0x55u8; n];
+            decode_streams_scalar(&mut out_scalar, &payload, &tbl).unwrap();
+            decode_streams_fast(&mut out_fast, &payload, &tbl).unwrap();
+            assert_eq!(out_scalar, plain, "scalar mismatch n={n}");
+            assert_eq!(out_fast, out_scalar, "fast vs scalar mismatch n={n}");
+        }
+
+        // Singleton length-1 differential check across sizes > 60
+        let mut s_len = [0u8; SYMBOL_CNT];
+        s_len[0x77] = 1;
+        let mut s_tbl = DecodeTable::new();
+        build_table_scalar(&s_len, &mut s_tbl).unwrap();
+        let n = 200usize;
+        let mut payload = Vec::new();
+        let mut sizes = Vec::new();
+        for k in 0..PAYLOAD_SPLIT {
+            let cnt = (n - 1 - k) / PAYLOAD_SPLIT + 1;
+            let bytes = cnt.div_ceil(8);
+            payload.extend(core::iter::repeat_n(0x00u8, bytes));
+            if k + 1 < PAYLOAD_SPLIT {
+                sizes.extend_from_slice(&(bytes as u16).to_le_bytes());
+            }
+        }
+        payload.extend_from_slice(&sizes);
+        let mut out_s = vec![0u8; n];
+        let mut out_f = vec![0u8; n];
+        decode_streams_scalar(&mut out_s, &payload, &s_tbl).unwrap();
+        decode_streams_fast(&mut out_f, &payload, &s_tbl).unwrap();
+        assert_eq!(out_f, out_s);
+        assert!(out_f.iter().all(|&b| b == 0x77));
     }
 }

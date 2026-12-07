@@ -135,7 +135,7 @@ pub fn decode_into_with_scratch(
     dst: &mut [u8],
     scratch: &mut EntropyScratch,
 ) -> Result<usize, Error> {
-    decode_scalar_with_scratch(src, dst, scratch)
+    decode_with_mode::<true>(src, dst, scratch)
 }
 
 /// Exact scalar oracle decoder for Entropy streams (allocates temporary scratch).
@@ -149,6 +149,14 @@ pub fn decode_scalar(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
 /// Permanently preserved as the semantic reference against which optimized kernels
 /// are differentially verified.
 pub fn decode_scalar_with_scratch(
+    src: &[u8],
+    dst: &mut [u8],
+    scratch: &mut EntropyScratch,
+) -> Result<usize, Error> {
+    decode_with_mode::<false>(src, dst, scratch)
+}
+
+fn decode_with_mode<const FAST: bool>(
     src: &[u8],
     dst: &mut [u8],
     scratch: &mut EntropyScratch,
@@ -222,7 +230,7 @@ pub fn decode_scalar_with_scratch(
             p += 1 + len;
         } else if mode <= MODE_SUB_DELTA {
             scratch.ensure_capacity(max_block_cap);
-            p = decode_coded_block_scalar(src, p, pend, dst, out, len, &mut repeat, scratch)?;
+            p = decode_coded_block::<FAST>(src, p, pend, dst, out, len, &mut repeat, scratch)?;
         } else {
             return Err(Error::Corrupt(CorruptKind::InvalidBlockMode(mode)));
         }
@@ -329,7 +337,7 @@ pub fn run_commands_scalar(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_coded_block_scalar(
+fn decode_coded_block<const FAST: bool>(
     src: &[u8],
     mut p: usize,
     pend: usize,
@@ -437,23 +445,24 @@ fn decode_coded_block_scalar(
             let raw_slice = &src[p..p + sz];
             if ((coded >> s) & 1) != 0 {
                 let plain = plain_size[s];
+                let decode_huff = if FAST {
+                    huffman::decode_fast
+                } else {
+                    huffman::decode_scalar
+                };
                 match s {
                     S_CMD => {
-                        huffman::decode_scalar(&mut scratch.cmd[..plain], raw_slice, huff_table)?;
+                        decode_huff(&mut scratch.cmd[..plain], raw_slice, huff_table)?;
                         locs[s] = StreamLoc::ScratchCmd(plain);
                     }
                     S_LIT => {
-                        huffman::decode_scalar(&mut scratch.lit[..plain], raw_slice, huff_table)?;
+                        decode_huff(&mut scratch.lit[..plain], raw_slice, huff_table)?;
                         locs[s] = StreamLoc::ScratchLit(plain);
                     }
                     _ => {
                         let start = plane_off;
                         let end = start + plain;
-                        huffman::decode_scalar(
-                            &mut scratch.planes[start..end],
-                            raw_slice,
-                            huff_table,
-                        )?;
+                        decode_huff(&mut scratch.planes[start..end], raw_slice, huff_table)?;
                         locs[s] = StreamLoc::ScratchPlane(start, end);
                         plane_off = end + STREAM_PAD;
                     }
@@ -981,6 +990,13 @@ mod tests {
         assert_eq!(written, n, "[{name}] written len");
         assert_eq!(dst, expected, "[{name}] decoded bytes");
 
+        // Differential check against the scalar oracle.
+        let mut dst_scalar = vec![0x55u8; n];
+        let written_s = decode_scalar(&stream, &mut dst_scalar)
+            .unwrap_or_else(|e| panic!("[{name}] decode_scalar failed: {e:?}"));
+        assert_eq!(written_s, n);
+        assert_eq!(dst, dst_scalar, "[{name}] fast vs scalar mismatch");
+
         // Verify inspect_stream succeeds on valid stream.
         let stats = inspect_stream(&stream)
             .unwrap_or_else(|e| panic!("[{name}] inspect_stream failed: {e:?}"));
@@ -1264,7 +1280,9 @@ mod tests {
         let (stream, expected) = b.finish();
         let n = expected.len();
         let mut dst = vec![0u8; n];
+        let mut dst_s = vec![0u8; n];
         let mut decoder = Decoder::new();
+        let mut scratch_s = EntropyScratch::new();
 
         let mut seed = 0x1928_3746u32;
         let mut rnd = || -> usize {
@@ -1289,8 +1307,12 @@ mod tests {
                     m[pos] ^= 1u8 << (rnd() & 7);
                 }
             }
-            if let Ok(w) = decoder.decode_into(&m, &mut dst) {
+            let r_fast = decoder.decode_into(&m, &mut dst);
+            let r_scalar = decode_scalar_with_scratch(&m, &mut dst_s, &mut scratch_s);
+            assert_eq!(r_fast.is_ok(), r_scalar.is_ok(), "trial {trial} ok mismatch");
+            if let Ok(w) = r_fast {
                 assert_eq!(w, n);
+                assert_eq!(dst, dst_s, "trial {trial} decoded bytes mismatch");
             }
         }
     }
