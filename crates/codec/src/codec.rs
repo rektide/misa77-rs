@@ -166,10 +166,16 @@ impl Encoder {
         self.config.level
     }
 
+    const fn is_level_supported(level: Level) -> bool {
+        matches!(level, Level::L1 | Level::L2 | Level::L3)
+    }
+
     /// Encode `src` into a raw `misa77` stream in `dst`, returning exact bytes written.
     pub fn encode_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
         crate::zone!("misa77.compress");
         match self.config.level {
+            Level::L1 => light::encode_l1(src, dst, &mut self.light_scratch),
+            Level::L2 => light::encode_l2(src, dst, &mut self.light_scratch),
             Level::L3 => light::encode_l3(src, dst, &mut self.light_scratch),
             other => Err(Error::UnsupportedLevel(other)),
         }
@@ -177,7 +183,7 @@ impl Encoder {
 
     /// Encode `src` into a raw `misa77` stream in `dst`, reusing its capacity when sufficient.
     pub fn encode_into_vec(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<usize, Error> {
-        if self.config.level != Level::L3 {
+        if !Self::is_level_supported(self.config.level) {
             return Err(Error::UnsupportedLevel(self.config.level));
         }
         let bound_u64 = compress_bound(src.len() as u64, self.config.level)?;
@@ -191,7 +197,7 @@ impl Encoder {
 
     /// Encode `src` into an `MSA7` `.misa77` container in `dst`, returning exact bytes written.
     pub fn encode_container_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        if self.config.level != Level::L3 {
+        if !Self::is_level_supported(self.config.level) {
             return Err(Error::UnsupportedLevel(self.config.level));
         }
         if dst.len() < CONTAINER_HEADER_SIZE {
@@ -228,7 +234,7 @@ impl Encoder {
         src: &[u8],
         dst: &mut Vec<u8>,
     ) -> Result<usize, Error> {
-        if self.config.level != Level::L3 {
+        if !Self::is_level_supported(self.config.level) {
             return Err(Error::UnsupportedLevel(self.config.level));
         }
         let bound_u64 = compress_bound(src.len() as u64, self.config.level)?;
@@ -267,16 +273,13 @@ mod tests {
         assert_eq!(decoded, plain);
 
         let mut enc = Encoder::new(cfg);
-        for unimpl in [
-            Level::L1,
-            Level::L2,
-            Level::L4,
-            Level::L5,
-            Level::L6,
-            Level::L11,
-            Level::L12,
-            Level::L13,
-        ] {
+        for implemented in [Level::L1, Level::L2, Level::L3] {
+            enc.set_level(implemented);
+            let cont = encode_container_vec(&plain, EncodeConfig { level: implemented }).unwrap();
+            let decoded = decode_container_vec(&cont, DecodeConfig::default()).unwrap();
+            assert_eq!(decoded, plain);
+        }
+        for unimpl in [Level::L4, Level::L5, Level::L6, Level::L11, Level::L12, Level::L13] {
             enc.set_level(unimpl);
             assert_eq!(
                 enc.encode_into(&plain, &mut [0u8; 512]),

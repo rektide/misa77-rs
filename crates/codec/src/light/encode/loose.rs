@@ -1,12 +1,11 @@
 //! Level-3 Light encoder (`light_loose`), ported faithfully from upstream
 //! `src/compressor_zoo/light_loose_cimpl.h` under `#![forbid(unsafe_code)]`.
 
-use alloc::vec::Vec;
-
 use crate::{
     error::Error,
     light::{
         decode::{LITERAL_SUFFIX_MIN, MAX_MATCH_LEN, MIN_MATCH_LEN},
+        encode::{EncodeScratch, lcp32_scalar, load_u64_le},
         writer::{LightWriter, write_small},
     },
     wire::{LIGHT_SMALL_LIM, MAX_SRC_SIZE},
@@ -57,38 +56,6 @@ impl Row {
     };
 }
 
-/// Reusable heap workspace for Light encoders, eliminating per-call hash-table
-/// allocations across repeated [`crate::Encoder`] calls.
-#[derive(Debug, Default)]
-pub struct EncodeScratch {
-    pub(crate) hashtab: Vec<Row>,
-    pub(crate) hashtab_idx: Vec<u8>,
-}
-
-impl EncodeScratch {
-    /// Allocate an empty reusable encoder workspace.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            hashtab: Vec::new(),
-            hashtab_idx: Vec::new(),
-        }
-    }
-
-    fn prepare(&mut self, row_bits: u32) -> (&mut [Row], &mut [u8]) {
-        let num_rows = 1usize << row_bits;
-        let old_len = self.hashtab.len();
-        let clear_len = old_len.min(num_rows);
-        self.hashtab[..clear_len].fill(Row::ZERO);
-        self.hashtab_idx[..clear_len].fill(0);
-        if old_len < num_rows {
-            self.hashtab.resize(num_rows, Row::ZERO);
-            self.hashtab_idx.resize(num_rows, 0);
-        }
-        (&mut self.hashtab[..num_rows], &mut self.hashtab_idx[..num_rows])
-    }
-}
-
 #[derive(Copy, Clone)]
 struct HashKey {
     bucket: u32,
@@ -109,12 +76,6 @@ fn make_key(v: u64, row_bits: u32) -> HashKey {
     }
 }
 
-#[inline(always)]
-fn load_u64_le(src: &[u8], off: usize) -> u64 {
-    let bytes: [u8; 8] = src[off..off + 8].try_into().unwrap();
-    u64::from_le_bytes(bytes)
-}
-
 /// Scalar semantic oracle for the Level-3 16-slot row filter predicate.
 ///
 /// Bit `j` (`0..16`) is set iff `((key.wrapping_sub(row[j])) & keep) == 0`.
@@ -130,40 +91,6 @@ pub fn row_mask_scalar(row: &[u32; ROW_WID], key: u32, keep: u32) -> u16 {
         j += 1;
     }
     mask
-}
-
-/// First differing byte index in `0..=32` between two 32-byte windows (scalar `u64` XOR + CTZ).
-#[inline(always)]
-pub(crate) fn lcp32_scalar(a: &[u8; 32], b: &[u8; 32]) -> usize {
-    let mut off = 0usize;
-    while off < 32 {
-        let va = u64::from_le_bytes([
-            a[off],
-            a[off + 1],
-            a[off + 2],
-            a[off + 3],
-            a[off + 4],
-            a[off + 5],
-            a[off + 6],
-            a[off + 7],
-        ]);
-        let vb = u64::from_le_bytes([
-            b[off],
-            b[off + 1],
-            b[off + 2],
-            b[off + 3],
-            b[off + 4],
-            b[off + 5],
-            b[off + 6],
-            b[off + 7],
-        ]);
-        let x = va ^ vb;
-        if x != 0 {
-            return off + ((x.trailing_zeros() as usize) >> 3);
-        }
-        off += 8;
-    }
-    32
 }
 
 /// Kernel policy for the Level-3 match finder (dispatched once per stream).
@@ -268,7 +195,7 @@ pub(crate) fn encode_l3_with<K: LooseKernel>(
     {
         row_bits += 1;
     }
-    let (hashtab, hashtab_idx) = scratch.prepare(row_bits);
+    let (hashtab, hashtab_idx) = scratch.prepare_l3(row_bits);
     let bucket_mask = hashtab.len() - 1;
     debug_assert_eq!(hashtab.len(), hashtab_idx.len());
     debug_assert!(hashtab.len().is_power_of_two());

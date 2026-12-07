@@ -10,5 +10,5 @@ pub use decode::{
     decode_into, decode_scalar, inspect_stream,
 };
 #[cfg(feature = "alloc")]
-pub use encode::{EncodeScratch, encode_l3, row_mask_scalar};
+pub use encode::{EncodeScratch, encode_l1, encode_l2, encode_l3, row_mask_scalar};
 pub use writer::LightWriter;

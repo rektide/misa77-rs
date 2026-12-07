@@ -50,7 +50,10 @@ mod tests {
     use fearless_simd::{Level, dispatch};
 
     use super::*;
-    use crate::light::encode::loose::{KEEP4, KEEP5, KEEP7, lcp32_scalar, row_mask_scalar};
+    use crate::light::encode::{
+        lcp32_scalar,
+        loose::{KEEP4, KEEP5, KEEP7, row_mask_scalar},
+    };
 
     struct Rng(u64);
     impl Rng {

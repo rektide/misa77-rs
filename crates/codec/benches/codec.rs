@@ -74,9 +74,9 @@ fn bench_decode_pair(c: &mut Criterion, id: &str, raw: &[u8], expected: &[u8]) {
     group.finish();
 }
 
-fn bench_encode_l3(c: &mut Criterion, name: &str, plain: &[u8]) {
-    let cfg = EncodeConfig { level: Level::L3 };
-    let bound = compress_bound(plain.len() as u64, Level::L3).expect("valid bound") as usize;
+fn bench_encode_level(c: &mut Criterion, name: &str, plain: &[u8], level: Level) {
+    let cfg = EncodeConfig { level };
+    let bound = compress_bound(plain.len() as u64, level).expect("valid bound") as usize;
     let mut dst = vec![0u8; bound];
     let mut encoder = Encoder::new(cfg);
 
@@ -90,7 +90,8 @@ fn bench_encode_l3(c: &mut Criterion, name: &str, plain: &[u8]) {
     assert_eq!(dec_n, plain.len());
     assert_eq!(decoded, plain, "roundtrip mismatch for {name}");
 
-    let id = format!("rust/{name}/l3/encode");
+    let lv = level.as_u8();
+    let id = format!("rust/{name}/l{lv}/encode");
     let pct = if plain.is_empty() {
         0.0
     } else {
@@ -283,11 +284,13 @@ fn bench_codec(c: &mut Criterion) {
         }
     }
 
-    // Level-3 Rust encode benchmarks for all standard fixtures (standalone, no oracle required).
-    if levels_filter.contains(&3) {
-        for spec in fixtures::STANDARD_FIXTURES {
-            let plain = fixtures::generate_named(spec.name).unwrap();
-            bench_encode_l3(c, spec.name, &plain);
+    // Rust encode benchmarks for all implemented Light levels (standalone, no oracle required).
+    for level in [Level::L1, Level::L2, Level::L3] {
+        if levels_filter.contains(&level.as_u8()) {
+            for spec in fixtures::STANDARD_FIXTURES {
+                let plain = fixtures::generate_named(spec.name).unwrap();
+                bench_encode_level(c, spec.name, &plain, level);
+            }
         }
     }
 
