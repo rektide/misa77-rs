@@ -3,6 +3,6 @@
 mod decode;
 
 pub use decode::{
-    BLOCK_HEADER_SIZE, HeavyStats, LITERAL_SUFFIX_MIN, MIN_DIS, decode_into, decode_scalar,
-    inspect_stream,
+    BLOCK_HEADER_SIZE, HeavyStats, LITERAL_SUFFIX_MIN, MIN_DIS, decode_fast, decode_into,
+    decode_scalar, inspect_stream,
 };

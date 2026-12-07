@@ -1,7 +1,10 @@
-//! Heavy format decoder (exact scalar semantic oracle + stream inspection).
+//! Heavy format decoder (safe batched fast path, exact scalar semantic oracle, and stream inspection).
 
 use crate::{
-    codebook::{HEAVY_MIN_DIS, HeavyKind, codebook_for},
+    codebook::{
+        DecodeTables, HEAVY_BIG_FLAG, HEAVY_DEC_LITERAL_COPY, HEAVY_MAX_SMALL_LEN, HEAVY_MIN_DIS,
+        HeavyKind, codebook_for, tables_for,
+    },
     copy::copy_match_overlap,
     error::{CorruptKind, Error},
     wire::{Format, HEADER_SIZE, HEAVY_SMALL_LIM, Header, HeavyCodebook},
@@ -13,6 +16,11 @@ pub const MIN_DIS: usize = HEAVY_MIN_DIS;
 pub const LITERAL_SUFFIX_MIN: usize = 32;
 /// Fixed Heavy block header size in bytes (`[u24 tok][u24 off][u24 lit]`).
 pub const BLOCK_HEADER_SIZE: usize = 9;
+
+const DEC_LITERAL_COPY: usize = HEAVY_DEC_LITERAL_COPY;
+const VECTOR_WIDTH: usize = HEAVY_MAX_SMALL_LEN;
+const OFFSET_LOAD: usize = 4;
+const MAX_SMALL_OUT: usize = DEC_LITERAL_COPY + VECTOR_WIDTH;
 
 /// Non-timed structural statistics for a valid Heavy stream (`misa77 inspect`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -50,7 +58,333 @@ fn read_u24_le(src: &[u8], off: usize) -> usize {
 ///
 /// Zero heap allocation (`#![no_std]` compatible).
 pub fn decode_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-    decode_scalar(src, dst)
+    decode_fast(src, dst)
+}
+
+#[inline(always)]
+fn copy16(src: &[u8], s_off: usize, dst: &mut [u8], d_off: usize) {
+    let chunk: [u8; 16] = src[s_off..s_off + 16].try_into().unwrap();
+    dst[d_off..d_off + 16].copy_from_slice(&chunk);
+}
+
+#[inline(always)]
+fn copy_match32(dst: &mut [u8], out: usize, dist: usize) {
+    let src_start = out - dist;
+    let chunk: [u8; 32] = dst[src_start..src_start + 32].try_into().unwrap();
+    dst[out..out + 32].copy_from_slice(&chunk);
+}
+
+#[inline(always)]
+fn copy_match_big(dst: &mut [u8], out: usize, dist: usize, len: usize) {
+    if len <= 2 * VECTOR_WIDTH {
+        copy_match32(dst, out, dist);
+        if len > VECTOR_WIDTH {
+            copy_match32(dst, out + VECTOR_WIDTH, dist);
+        }
+    } else {
+        copy_match_overlap(dst, out, dist, len);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_exact_step(
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &DecodeTables,
+    cp: &mut usize,
+    op: &mut usize,
+    op_end: usize,
+    lp: &mut usize,
+    lp_end: usize,
+    out: &mut usize,
+    out_lim: usize,
+    repeat_v: &mut Option<usize>,
+) -> Result<(), Error> {
+    let c = src[*cp] as usize;
+    *cp += 1;
+
+    let lit = tables.full_lit[c] as usize;
+    let len = tables.full_len[c] as usize;
+    let ob = (tables.nb[c] & !HEAVY_BIG_FLAG) as usize;
+
+    if lit > lp_end - *lp || ob > op_end - *op {
+        return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+    }
+    if *out > out_lim || lit + len > out_lim - *out {
+        return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+    }
+
+    if lit > 0 {
+        dst[*out..*out + lit].copy_from_slice(&src[*lp..*lp + lit]);
+        *lp += lit;
+        *out += lit;
+    }
+
+    if ob > 0 {
+        let mut v = 0usize;
+        for i in 0..ob {
+            v |= (src[*op + i] as usize) << (8 * i);
+        }
+        *op += ob;
+        *repeat_v = Some(v);
+    }
+
+    if len > 0 {
+        let v = repeat_v.ok_or(Error::Corrupt(CorruptKind::UninitializedRepeat))?;
+        let dis = v + MIN_DIS;
+        if dis > *out {
+            return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+        }
+        copy_match_big(dst, *out, dis, len);
+        *out += len;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_fast_block(
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &DecodeTables,
+    mut cp: usize,
+    cp_end: usize,
+    mut op: usize,
+    op_end: usize,
+    mut lp: usize,
+    lp_end: usize,
+    mut out: usize,
+    out_lim: usize,
+    mut repeat_v: Option<usize>,
+) -> Result<(usize, Option<usize>), Error> {
+    let src_len = src.len();
+    let n = dst.len();
+
+    while cp < cp_end {
+        if lp > lp_end || op > op_end {
+            return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+        }
+
+        let batch = if repeat_v.is_some() {
+            (cp_end - cp)
+                .min((src_len - lp) / DEC_LITERAL_COPY)
+                .min((src_len - op) / OFFSET_LOAD)
+                .min(if out < out_lim {
+                    (out_lim - out) / MAX_SMALL_OUT
+                } else {
+                    0
+                })
+        } else {
+            0
+        };
+
+        if batch > 0 {
+            let mut v = repeat_v.unwrap();
+            let batch_end = cp + batch;
+            let mut hit_big: Option<usize> = None;
+
+            for &cmd in &src[cp..batch_end] {
+                let c = cmd as usize;
+                let nb = tables.nb[c];
+                if nb & HEAVY_BIG_FLAG != 0 {
+                    hit_big = Some(c);
+                    break;
+                }
+                cp += 1;
+
+                let lit = tables.lit[c] as usize;
+                let len = tables.len[c] as usize;
+                let m = tables.mask[c];
+
+                copy16(src, lp, dst, out);
+                out += lit;
+                lp += lit;
+
+                // Branchless masked 4-byte offset load (avoids ~45% mispredict on R vs S/N/F).
+                let loaded = u32::from_le_bytes(src[op..op + 4].try_into().unwrap());
+                let keep = if m == 0 { !0usize } else { 0usize };
+                v = ((loaded & m) as usize) | (v & keep);
+                op += nb as usize;
+
+                let dis = v + MIN_DIS;
+                if dis > out {
+                    return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                }
+
+                copy_match32(dst, out, dis);
+                out += len;
+            }
+
+            if let Some(c) = hit_big {
+                cp += 1;
+                let lit = tables.full_lit[c] as usize;
+                let len = tables.full_len[c] as usize;
+                let ob = (tables.nb[c] & !HEAVY_BIG_FLAG) as usize;
+
+                if lp > lp_end || op > op_end || lit > lp_end - lp || ob > op_end - op {
+                    return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+                }
+                if out > out_lim || lit + len > out_lim - out {
+                    return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                }
+
+                if lit > 0 {
+                    dst[out..out + lit].copy_from_slice(&src[lp..lp + lit]);
+                    lp += lit;
+                    out += lit;
+                }
+
+                if ob > 0 {
+                    let loaded = u32::from_le_bytes(src[op..op + 4].try_into().unwrap());
+                    v = (loaded & tables.mask[c]) as usize;
+                    op += ob;
+                }
+
+                if len > 0 {
+                    let dis = v + MIN_DIS;
+                    if dis > out {
+                        return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                    }
+                    copy_match_big(dst, out, dis, len);
+                    out += len;
+                }
+            }
+
+            repeat_v = Some(v);
+            continue;
+        }
+
+        decode_exact_step(
+            src,
+            dst,
+            tables,
+            &mut cp,
+            &mut op,
+            op_end,
+            &mut lp,
+            lp_end,
+            &mut out,
+            out_lim,
+            &mut repeat_v,
+        )?;
+    }
+
+    if lp > lp_end || op > op_end {
+        return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+    }
+    if op != op_end {
+        return Err(Error::Corrupt(CorruptKind::UnusedBlockBytes));
+    }
+
+    let trailing = lp_end - lp;
+    if trailing > n - out {
+        return Err(Error::Corrupt(CorruptKind::OutputSizeMismatch));
+    }
+    if trailing > 0 {
+        dst[out..out + trailing].copy_from_slice(&src[lp..lp_end]);
+        out += trailing;
+    }
+
+    Ok((out, repeat_v))
+}
+
+/// Safe batched fixed-width fast decoder for Heavy streams (`#![forbid(unsafe_code)]`).
+///
+/// Uses compile-time predecoded [`DecodeTables`] (`nb`, `lit`, `len`, `mask`) with
+/// 16-byte literal copies, 4-byte masked offset loads, and 32-byte match copies on
+/// small tokens, fast 32-byte chunked match expansion on big tokens, and an exact
+/// checked fallback before the first distance or at block/stream tails.
+pub fn decode_fast(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+    crate::zone!("heavy.decode");
+    let hdr = Header::parse(src)?;
+    let Format::Heavy(codebook) = hdr.format else {
+        return Err(Error::InvalidFlags(hdr.format.flags()));
+    };
+    decode_fast_with_header(src, dst, hdr, codebook)
+}
+
+pub(crate) fn decode_fast_with_header(
+    src: &[u8],
+    dst: &mut [u8],
+    hdr: Header,
+    codebook: HeavyCodebook,
+) -> Result<usize, Error> {
+    let n = hdr.uncompressed_len_usize()?;
+    if dst.len() < n {
+        return Err(Error::OutputBufferTooSmall {
+            needed: n,
+            available: dst.len(),
+        });
+    }
+
+    if hdr.uncompressed_len <= HEAVY_SMALL_LIM {
+        let needed = HEADER_SIZE + n;
+        if src.len() < needed {
+            return Err(Error::InputTooShort {
+                needed,
+                actual: src.len(),
+            });
+        }
+        if src.len() > needed {
+            return Err(Error::TrailingInput {
+                consumed: needed,
+                total: src.len(),
+            });
+        }
+        dst[..n].copy_from_slice(&src[HEADER_SIZE..needed]);
+        return Ok(n);
+    }
+
+    let tables = tables_for(codebook);
+    let dst = &mut dst[..n];
+    let out_lim = n - LITERAL_SUFFIX_MIN;
+
+    let mut pos = HEADER_SIZE;
+    let mut out = 0usize;
+    let mut repeat_v: Option<usize> = None;
+
+    while out < n {
+        crate::zone!("heavy.decode.block");
+        if src.len() - pos < BLOCK_HEADER_SIZE {
+            return Err(Error::InputTooShort {
+                needed: pos + BLOCK_HEADER_SIZE,
+                actual: src.len(),
+            });
+        }
+        let tok_cnt = read_u24_le(src, pos);
+        let off_cnt = read_u24_le(src, pos + 3);
+        let lit_cnt = read_u24_le(src, pos + 6);
+        let payload_start = pos + BLOCK_HEADER_SIZE;
+        let payload_total = tok_cnt + off_cnt + lit_cnt;
+        if payload_total > src.len() - payload_start {
+            return Err(Error::InputTooShort {
+                needed: payload_start + payload_total,
+                actual: src.len(),
+            });
+        }
+
+        let cp = payload_start;
+        let cp_end = cp + tok_cnt;
+        let op = cp_end;
+        let op_end = op + off_cnt;
+        let lp = op_end;
+        let lp_end = lp + lit_cnt;
+
+        (out, repeat_v) = decode_fast_block(
+            src, dst, tables, cp, cp_end, op, op_end, lp, lp_end, out, out_lim, repeat_v,
+        )?;
+        pos = lp_end;
+    }
+
+    if pos != src.len() {
+        return Err(Error::TrailingInput {
+            consumed: pos,
+            total: src.len(),
+        });
+    }
+    Ok(n)
 }
 
 /// Exact scalar semantic oracle for Heavy decoding.
@@ -697,6 +1031,101 @@ mod tests {
                     available: 255
                 })
             );
+        }
+    }
+
+    fn assert_fast_matches_scalar(stream: &[u8], dst_len: usize) {
+        let mut dst_fast = vec![0xA5u8; dst_len];
+        let mut dst_scalar = vec![0xA5u8; dst_len];
+        let r_fast = decode_fast(stream, &mut dst_fast);
+        let r_scalar = decode_scalar(stream, &mut dst_scalar);
+        assert_eq!(
+            r_fast.is_ok(),
+            r_scalar.is_ok(),
+            "accept/reject mismatch: fast={r_fast:?} scalar={r_scalar:?}"
+        );
+        if let (Ok(nf), Ok(ns)) = (r_fast, r_scalar) {
+            assert_eq!(nf, ns);
+            assert_eq!(dst_fast[..nf], dst_scalar[..ns]);
+        }
+    }
+
+    #[test]
+    fn fast_matches_scalar_on_batches_overlapping_and_mutations() {
+        // Worked ramp256 L6 stream
+        let ramp = fixtures::worked_ramp256_l6_raw();
+        assert_fast_matches_scalar(&ramp, 256);
+
+        // Multi-block stream exercising small batches, big L/R tokens, overlapping matches
+        // (len > dis at dis=33 and dis=64), small L tokens after repeat init, and exact 32B tail.
+        for codebook in [HeavyCodebook::A, HeavyCodebook::S] {
+            let mut b = HeavyBuilder::new(codebook);
+            // Block 1: starts with L before repeat init (exercises exact step), then S/N/R batches + big R(64), R(128)
+            b.tok(HeavyKind::L, 64, 0, 0);
+            b.tok(HeavyKind::S, 0, 5, MIN_DIS);
+            for i in 0..40 {
+                b.tok(HeavyKind::R, 1, 5, 0);
+                b.tok(HeavyKind::S, 0, 7, MIN_DIS + (i % 20));
+                if i % 5 == 0 {
+                    b.tok(HeavyKind::L, 4, 0, 0);
+                }
+                if i % 7 == 0 {
+                    b.tok(HeavyKind::R, 0, 64, 0);
+                }
+                if i % 11 == 0 {
+                    b.tok(HeavyKind::N, 2, 10, 40 + i * 3);
+                }
+            }
+            // Long overlapping repeat at dis = 33 (len = 256 > 33)
+            b.tok(HeavyKind::S, 0, 4, MIN_DIS);
+            b.tok(HeavyKind::R, 0, 256, 0);
+            b.end_block(5);
+
+            // Block 2: starts immediately with R (repeat carried across blocks!), plus big L and big R
+            b.tok(HeavyKind::R, 0, 32, 0);
+            b.tok(HeavyKind::L, 128, 0, 0);
+            if codebook == HeavyCodebook::A {
+                b.tok(HeavyKind::F, 0, 16, 512);
+            } else {
+                b.tok(HeavyKind::N, 0, 16, 512);
+            }
+            for _ in 0..30 {
+                b.tok(HeavyKind::R, 2, 6, 0);
+                b.tok(HeavyKind::N, 1, 7, 100);
+            }
+            b.tok(HeavyKind::R, 0, 1024, 0);
+            b.end_block(LITERAL_SUFFIX_MIN);
+
+            let s = b.stream();
+            let n = b.out.len();
+            // Exact-sized dst buffer (zero extra slack).
+            assert_fast_matches_scalar(&s, n);
+
+            // Mutation & truncation fuzzing (ported from upstream tests/roundtrip.cpp check_heavy)
+            let mut seed = 987_654_321u32 ^ (n as u32);
+            let mut rnd = || -> usize {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as usize
+            };
+            for trial in 0..500 {
+                let mut m = s.clone();
+                if trial % 4 == 3 && !m.is_empty() {
+                    let cut = rnd() % m.len();
+                    m.truncate(cut);
+                }
+                if !m.is_empty() {
+                    let flips = 1 + (rnd() % 3);
+                    for _ in 0..flips {
+                        let pos = if rnd() & 1 != 0 {
+                            rnd() % m.len().min(64)
+                        } else {
+                            rnd() % m.len()
+                        };
+                        m[pos] = (rnd() & 0xff) as u8;
+                    }
+                }
+                assert_fast_matches_scalar(&m, n);
+            }
         }
     }
 }
