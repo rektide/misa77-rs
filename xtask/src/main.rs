@@ -5,6 +5,7 @@
 //! - `perf`: capture `perf record` against Criterion cases or CLI invocations
 //! - `tracy`: capture localhost Tracy 0.15.0 traces and print `tracy-csvexport` summary
 //! - `compare-cpp`: paired warm-memory or tmpfs CLI comparison against C++ ASM=ON & ASM=OFF
+//! - `comparison-report`: verified warm-memory Silesia scorecard and regression comparison
 
 mod oracle;
 mod profiling;
@@ -121,6 +122,8 @@ enum Task {
         #[arg(long)]
         allow_unpinned: bool,
     },
+    /// Compare Rust and pinned C++ encode/decode throughput on verified Silesia files.
+    ComparisonReport(oracle::comparison_report::Options),
 }
 
 #[derive(Subcommand)]
@@ -290,5 +293,6 @@ fn main() -> Result<()> {
                 allow_unpinned,
             )
         }
+        Task::ComparisonReport(options) => oracle::comparison_report::run(&sh, &target, options),
     }
 }

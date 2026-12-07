@@ -1,14 +1,17 @@
 //! Upstream C++ oracle build (`MISA77_ASM=ON` & `OFF`), stream freezing,
 //! cross-decode interop, custom corpus caching, and paired C++ vs Rust comparisons.
 
+pub(crate) mod comparison_report;
+
 use std::{
     collections::BTreeMap,
     env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use misa77::fixtures;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,26 +40,21 @@ struct ManifestEntry {
     flags_hex: String,
 }
 
-#[allow(dead_code)]
 #[derive(Serialize, Deserialize)]
 struct CustomManifest {
     upstream_rev: String,
-    corpus_name: String,
-    source_path: String,
     entries: Vec<CustomManifestEntry>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Serialize, Deserialize)]
 struct CustomManifestEntry {
     name: String,
     level: u8,
-    plain_path: String,
     plain_bytes: usize,
     plain_sha256: String,
     raw_bytes: usize,
     raw_sha256: String,
-    flags_hex: String,
+    container_sha256: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -152,11 +150,14 @@ fn compile_bench_raw(sh: &Shell, inc_dir: &Path, lib: &Path, bench_bin: &Path) -
     if bench_bin.exists() && !is_newer_than(src, bench_bin) && !is_newer_than(lib, bench_bin) {
         return Ok(());
     }
+    let scratch = tempfile::tempdir_in(bench_bin.parent().context("missing benchmark binary parent")?)?;
+    let staged = scratch.path().join("bench_raw");
     cmd!(
         sh,
-        "g++ -O3 -std=c++20 -march=x86-64 -Wall -Wextra -I{inc_dir} {src} {lib} -o {bench_bin}"
+        "g++ -O3 -std=c++20 -march=x86-64 -Wall -Wextra -I{inc_dir} {src} {lib} -o {staged}"
     )
     .run()?;
+    fs::rename(staged, bench_bin)?;
     Ok(())
 }
 
@@ -276,6 +277,11 @@ fn ensure_oracle_binaries(
             rev == PINNED_UPSTREAM_REV,
             "upstream misa77 at {rev}, expected pinned {PINNED_UPSTREAM_REV} (pass --allow-unpinned to override)"
         );
+        ensure!(
+            cmd!(sh, "git -C {ref_dir} status --porcelain").read()?.is_empty(),
+            "upstream checkout {} has local changes (pass --allow-unpinned to override where supported)",
+            ref_dir.display()
+        );
     }
 
     fs::create_dir_all(cached_inc_dir.join("misa77"))?;
@@ -365,155 +371,120 @@ pub(crate) fn ensure_oracle(
     Ok(root)
 }
 
-fn sanitize_corpus_name(path: &Path) -> String {
-    let raw_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("custom");
-    let sanitized: String = raw_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
-        "custom".to_string()
-    } else {
-        sanitized
-    }
-}
-
-fn link_or_copy_plain(src: &Path, dst: &Path) -> Result<()> {
-    if dst.exists() || dst.symlink_metadata().is_ok() {
-        fs::remove_file(dst)?;
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(src, dst)
-            .with_context(|| format!("failed to symlink {} -> {}", src.display(), dst.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::copy(src, dst)
-            .with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
-    }
+fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().context("missing output parent")?)?;
+    staged.write_all(data)?;
+    staged.persist(path)?;
     Ok(())
 }
 
-/// Materialize frozen upstream `.misa77` + `.raw` streams for an external corpus
-/// (either a single file or a flat directory such as the Silesia corpus) under
-/// `target/oracle/<rev>/custom/<corpus_name>/`.
-///
-/// The returned directory can be passed directly in `MISA77_BENCH_CUSTOM_RAW`
-/// when running `cargo xtask bench` or `cargo bench -p misa77 --bench codec`.
-#[allow(dead_code)]
-pub(crate) fn prepare_custom_corpus(
+/// Freeze selected members from a verified corpus and check existing freezes against their
+/// recorded digests. The caller holds the cache lock. The layout also serves Criterion.
+fn prepare_custom_corpus(
     sh: &Shell,
-    target: &Path,
-    input_path: &Path,
+    root: &Path,
+    corpus_name: &str,
+    input_dir: &Path,
+    names: &[&str],
     levels: &[u8],
-    ref_override: Option<&Path>,
-    allow_unpinned: bool,
-) -> Result<PathBuf> {
-    let abs_input = std::path::absolute(input_path)?;
-    ensure!(
-        abs_input.exists(),
-        "custom corpus path does not exist: {}",
-        abs_input.display()
-    );
-    ensure!(!levels.is_empty(), "custom corpus requires at least one level");
-
-    let (root, rev) = ensure_oracle_binaries(sh, target, ref_override, allow_unpinned)?;
+) -> Result<(PathBuf, Vec<CustomManifestEntry>)> {
     let misa_on = root.join("build-asm-on/misa");
-
-    let corpus_name = sanitize_corpus_name(&abs_input);
-    let corpus_dir = root.join("custom").join(&corpus_name);
+    let corpus_dir = root.join("custom").join(corpus_name);
     let plain_dir = corpus_dir.join("plain");
     let streams_dir = corpus_dir.join("streams");
     fs::create_dir_all(&plain_dir)?;
     fs::create_dir_all(&streams_dir)?;
-
-    let mut input_files: Vec<PathBuf> = if abs_input.is_file() {
-        vec![abs_input.clone()]
-    } else if abs_input.is_dir() {
-        let mut files: Vec<PathBuf> = fs::read_dir(&abs_input)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.is_file()
-                    && p.file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|n| !n.starts_with('.'))
-            })
-            .collect();
-        files.sort();
-        ensure!(
-            !files.is_empty(),
-            "custom corpus directory contains no files: {}",
-            abs_input.display()
-        );
-        files
-    } else {
-        bail!(
-            "custom corpus path must be a regular file or directory: {}",
-            abs_input.display()
-        );
+    let manifest_path = corpus_dir.join("manifest.json");
+    let mut manifest: CustomManifest = match fs::read(&manifest_path) {
+        Ok(data) => serde_json::from_slice(&data).with_context(|| format!("invalid freeze manifest {}", manifest_path.display()))?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => CustomManifest {
+            upstream_rev: PINNED_UPSTREAM_REV.to_string(),
+            entries: Vec::new(),
+        },
+        Err(err) => return Err(err.into()),
     };
-    input_files.sort();
+    ensure!(
+        manifest.upstream_rev == PINNED_UPSTREAM_REV,
+        "unexpected upstream revision in {}",
+        manifest_path.display()
+    );
 
-    let mut entries = Vec::new();
-    for src_file in &input_files {
-        let file_name = sanitize_corpus_name(src_file);
-        let plain_bytes = fs::read(src_file)?;
-        let plain_sha = sha256_hex(&plain_bytes);
+    let mut selected = Vec::new();
+    for &name in names {
+        let file_name = name.to_string();
+        let plain = fs::read(input_dir.join(name))?;
+        let plain_sha = sha256_hex(&plain);
         let cached_plain = plain_dir.join(format!("{file_name}.bin"));
-        link_or_copy_plain(src_file, &cached_plain)?;
+        if cached_plain.exists() {
+            ensure!(
+                sha256_hex(&fs::read(&cached_plain)?) == plain_sha,
+                "plaintext SHA-256 mismatch: {}",
+                cached_plain.display()
+            );
+        } else {
+            write_atomic(&cached_plain, &plain)?;
+        }
 
         for &level in levels {
             let cont_path = streams_dir.join(format!("{file_name}.l{level}.misa77"));
             let raw_path = streams_dir.join(format!("{file_name}.l{level}.raw"));
-            if !cont_path.exists() || !raw_path.exists() {
+            if let Some(entry) = manifest.entries.iter().find(|entry| entry.name == name && entry.level == level) {
+                ensure!(
+                    entry.plain_bytes == plain.len() && entry.plain_sha256 == plain_sha,
+                    "frozen plaintext identity mismatch for {name} L{level}"
+                );
+                let container = fs::read(&cont_path).with_context(|| format!("reading {}", cont_path.display()))?;
+                ensure!(
+                    sha256_hex(&container) == entry.container_sha256,
+                    "archive SHA-256 mismatch: {}",
+                    cont_path.display()
+                );
+                let raw = fs::read(&raw_path).with_context(|| format!("reading {}", raw_path.display()))?;
+                ensure!(
+                    raw.len() == entry.raw_bytes && sha256_hex(&raw) == entry.raw_sha256,
+                    "archive SHA-256 or size mismatch: {}",
+                    raw_path.display()
+                );
+                ensure!(
+                    misa77::unwrap_container_checked(&container)?.2 == raw,
+                    "raw/container mismatch: {}",
+                    cont_path.display()
+                );
+                selected.push(entry.clone());
+            } else {
+                eprintln!("Freezing {name} L{level} with upstream {SHORT_REV}");
+                let scratch = tempfile::tempdir_in(&streams_dir)?;
+                let staged_container = scratch.path().join("stream.misa77");
                 let lv_str = level.to_string();
-                cmd!(
-                    sh,
-                    "{misa_on} compress -l {lv_str} -f {src_file} -o {cont_path}"
-                )
-                .quiet()
-                .run()?;
-                let cont = fs::read(&cont_path)?;
-                ensure!(cont.len() >= 14, "compressed container too short");
-                fs::write(&raw_path, &cont[6..])?;
+                cmd!(sh, "{misa_on} compress -l {lv_str} -f {cached_plain} -o {staged_container}")
+                    .quiet()
+                    .run()?;
+                let cont = fs::read(&staged_container)?;
+                let (container, hdr, raw) = misa77::unwrap_container_checked(&cont)?;
+                ensure!(
+                    container.version == misa77::Level::from_i32(level.into())?.container_version(),
+                    "unexpected archive format for {name} L{level}"
+                );
+                ensure!(hdr.uncompressed_len_usize()? == plain.len(), "invalid archive length for {name} L{level}");
+                let entry = CustomManifestEntry {
+                    name: file_name.clone(),
+                    level,
+                    plain_bytes: plain.len(),
+                    plain_sha256: plain_sha.clone(),
+                    raw_bytes: raw.len(),
+                    raw_sha256: sha256_hex(raw),
+                    container_sha256: sha256_hex(&cont),
+                };
+                write_atomic(&raw_path, raw)?;
+                fs::rename(staged_container, cont_path)?;
+                selected.push(entry.clone());
+                manifest.entries.push(entry);
+                // Publish the manifest last; unrecorded files from interrupted freezes are rebuilt.
+                write_atomic(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
             }
-            let raw = fs::read(&raw_path)?;
-            ensure!(raw.len() >= 8, "frozen custom raw stream too short");
-            entries.push(CustomManifestEntry {
-                name: file_name.clone(),
-                level,
-                plain_path: src_file.display().to_string(),
-                plain_bytes: plain_bytes.len(),
-                plain_sha256: plain_sha.clone(),
-                raw_bytes: raw.len(),
-                raw_sha256: sha256_hex(&raw),
-                flags_hex: format!("0x{:02x}", raw[7]),
-            });
         }
     }
-
-    let manifest = CustomManifest {
-        upstream_rev: rev,
-        corpus_name,
-        source_path: abs_input.display().to_string(),
-        entries,
-    };
-    fs::write(
-        corpus_dir.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
-    Ok(corpus_dir)
+    Ok((corpus_dir, selected))
 }
 
 pub(crate) fn run_interop(
@@ -671,8 +642,8 @@ fn median_u64(samples: &[u64]) -> u64 {
     let mut sorted = samples.to_vec();
     sorted.sort_unstable();
     let mid = sorted.len() / 2;
-    if sorted.len() % 2 == 0 {
-        (sorted[mid - 1] + sorted[mid]) / 2
+    if sorted.len().is_multiple_of(2) {
+        sorted[mid - 1].midpoint(sorted[mid])
     } else {
         sorted[mid]
     }
@@ -717,6 +688,25 @@ fn combine_bench_outputs(fwd: BenchRawOutput, rev: BenchRawOutput) -> Result<Ben
     })
 }
 
+fn run_palindrome(
+    implementations: &[ImplKind],
+    mut run_one: impl FnMut(ImplKind) -> Result<BenchRawOutput>,
+) -> Result<BTreeMap<&'static str, BenchRawOutput>> {
+    let mut legs = BTreeMap::new();
+    for kind in palindrome_order(implementations) {
+        let result = run_one(kind)?;
+        ensure!(result.impl_name == kind.name(), "unexpected bench implementation {}", result.impl_name);
+        legs.entry(kind.json_key()).or_insert_with(Vec::new).push(result);
+    }
+    legs.into_iter()
+        .map(|(name, mut pair)| {
+            ensure!(pair.len() == 2, "expected 2 palindrome legs for {name}");
+            let reverse = pair.pop().unwrap();
+            Ok((name, combine_bench_outputs(pair.pop().unwrap(), reverse)?))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_compare_cpp(
     sh: &Shell,
@@ -741,8 +731,13 @@ pub(crate) fn run_compare_cpp(
     let cpp_asm_on_cli = root.join("build-asm-on/misa");
     let cpp_asm_off_cli = root.join("build-asm-off/misa");
 
-    let rust_scalar_cli = build_rust_cli(sh, target, "release", &[])?;
+    let mut rust_scalar_cli = build_rust_cli(sh, target, "release", &[])?;
+    let rust_binaries = tempfile::tempdir_in(target)?;
     let rust_simd_cli = if include_simd {
+        // Cargo puts both feature variants at the same path.
+        let scalar_copy = rust_binaries.path().join("misa77-scalar");
+        fs::copy(&rust_scalar_cli, &scalar_copy)?;
+        rust_scalar_cli = scalar_copy;
         Some(build_rust_cli(sh, target, "release", &["simd"])?)
     } else {
         None
@@ -877,60 +872,22 @@ pub(crate) fn run_compare_cpp(
             let raw_sha = sha256_hex(&raw_bytes);
             let plain_sha = sha256_hex(&plain_bytes);
 
-            let run_one = |kind: ImplKind| -> Result<BenchRawOutput> {
-                match kind {
-                    ImplKind::CppAsmOn => run_cpp_bench(
-                        &cpp_asm_on_bench,
-                        kind.name(),
-                        &raw,
-                        &plain,
-                        passes_per_leg,
-                        min_pass_ms,
-                        core,
-                    ),
-                    ImplKind::CppAsmOff => run_cpp_bench(
-                        &cpp_asm_off_bench,
-                        kind.name(),
-                        &raw,
-                        &plain,
-                        passes_per_leg,
-                        min_pass_ms,
-                        core,
-                    ),
-                    ImplKind::RustScalar => run_rust_bench(
-                        &rust_scalar_cli,
-                        &raw,
-                        &plain,
-                        passes_per_leg,
-                        min_pass_ms,
-                        core,
-                    ),
-                    ImplKind::RustSimd => run_rust_bench(
-                        rust_simd_cli.as_deref().unwrap(),
-                        &raw,
-                        &plain,
-                        passes_per_leg,
-                        min_pass_ms,
-                        core,
-                    ),
-                }
+            let bench = RawBench {
+                raw: &raw,
+                plain: &plain,
+                passes: passes_per_leg,
+                min_pass_ms,
+                core,
             };
-
-            // Balanced alternating palindrome: A, B, C[, D], [D, ]C, B, A
-            let mut legs: BTreeMap<&str, Vec<BenchRawOutput>> = BTreeMap::new();
-            for &kind in &schedule_order {
-                let res = run_one(kind)?;
-                legs.entry(kind.json_key()).or_default().push(res);
-            }
-
-            let mut combined: BTreeMap<&str, BenchRawOutput> = BTreeMap::new();
-            for &kind in &active_impls {
-                let mut pair = legs.remove(kind.json_key()).unwrap();
-                ensure!(pair.len() == 2, "expected 2 palindrome legs for {}", kind.name());
-                let rev = pair.pop().unwrap();
-                let fwd = pair.pop().unwrap();
-                combined.insert(kind.json_key(), combine_bench_outputs(fwd, rev)?);
-            }
+            let combined = run_palindrome(&active_impls, |kind| {
+                let bin = match kind {
+                    ImplKind::CppAsmOn => &cpp_asm_on_bench,
+                    ImplKind::CppAsmOff => &cpp_asm_off_bench,
+                    ImplKind::RustScalar => &rust_scalar_cli,
+                    ImplKind::RustSimd => rust_simd_cli.as_ref().unwrap(),
+                };
+                bench.run(kind, bin, None)
+            })?;
 
             let r_on = &combined["cpp_asm_on"];
             let r_off = &combined["cpp_asm_off"];
@@ -1005,57 +962,50 @@ fn spawn_with_optional_taskset(core: Option<usize>, bin: &Path) -> Command {
     }
 }
 
-fn run_cpp_bench(
-    bin: &Path,
-    name: &str,
-    raw: &Path,
-    plain: &Path,
+struct RawBench<'a> {
+    raw: &'a Path,
+    plain: &'a Path,
     passes: usize,
     min_pass_ms: u64,
     core: Option<usize>,
-) -> Result<BenchRawOutput> {
-    let out = spawn_with_optional_taskset(core, bin)
-        .arg(name)
-        .arg(raw)
-        .arg(plain)
-        .arg(passes.to_string())
-        .arg(min_pass_ms.to_string())
-        .output()
-        .with_context(|| format!("failed to execute {}", bin.display()))?;
-    ensure!(
-        out.status.success(),
-        "{name} bench failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).context("invalid JSON from C++ bench_raw")
 }
 
-fn run_rust_bench(
-    cli: &Path,
-    raw: &Path,
-    plain: &Path,
-    passes: usize,
-    min_pass_ms: u64,
-    core: Option<usize>,
-) -> Result<BenchRawOutput> {
-    let out = spawn_with_optional_taskset(core, cli)
-        .arg("bench-raw")
-        .arg(raw)
-        .arg(plain)
-        .args([
-            "--passes",
-            &passes.to_string(),
-            "--min-pass-ms",
-            &min_pass_ms.to_string(),
-        ])
-        .output()
-        .with_context(|| format!("failed to execute {}", cli.display()))?;
-    ensure!(
-        out.status.success(),
-        "rust bench-raw failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).context("invalid JSON from rust bench-raw")
+impl RawBench<'_> {
+    fn run(&self, kind: ImplKind, bin: &Path, encode_level: Option<u8>) -> Result<BenchRawOutput> {
+        let mut command = spawn_with_optional_taskset(self.core, bin);
+        let passes = self.passes.to_string();
+        let min_pass_ms = self.min_pass_ms.to_string();
+        match kind {
+            ImplKind::CppAsmOn | ImplKind::CppAsmOff => {
+                command
+                    .arg(kind.name())
+                    .arg(self.raw)
+                    .arg(self.plain)
+                    .args([passes, min_pass_ms]);
+                if let Some(level) = encode_level {
+                    command.arg(level.to_string());
+                }
+            }
+            ImplKind::RustScalar | ImplKind::RustSimd => {
+                command
+                    .arg("bench-raw")
+                    .arg(self.raw)
+                    .arg(self.plain)
+                    .args(["--passes", &passes, "--min-pass-ms", &min_pass_ms]);
+                if let Some(level) = encode_level {
+                    command.arg("--encode-level").arg(level.to_string());
+                }
+            }
+        }
+        let out = command.output().with_context(|| format!("failed to execute {}", bin.display()))?;
+        ensure!(
+            out.status.success(),
+            "{} bench failed: {}",
+            kind.name(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).with_context(|| format!("invalid JSON from {}", bin.display()))
+    }
 }
 
 fn time_cli_decompress_passes(
@@ -1158,11 +1108,5 @@ mod tests {
     #[test]
     fn cpu_model_is_non_empty() {
         assert!(!detect_cpu_model().is_empty());
-    }
-
-    #[test]
-    fn sanitize_corpus_name_strips_weird_chars() {
-        assert_eq!(sanitize_corpus_name(Path::new("/tmp/silesia corpus!")), "silesia_corpus_");
-        assert_eq!(sanitize_corpus_name(Path::new("/tmp/dickens")), "dickens");
     }
 }

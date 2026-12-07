@@ -12,8 +12,8 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use misa77::{
-    DecodeConfig, Decoder, EncodeConfig, Format, Header, Level, decode_into, encode_container_vec,
-    encode_vec, entropy, heavy, light, unwrap_container_checked,
+    DecodeConfig, Decoder, EncodeConfig, Format, Header, Level, compress_bound, decode_into, encode_container_vec, encode_into, encode_vec, entropy, heavy,
+    light, unwrap_container_checked,
 };
 use serde::Serialize;
 use tempfile::NamedTempFile;
@@ -92,9 +92,9 @@ enum Command {
         #[arg(long)]
         raw: bool,
     },
-    /// Warm in-memory decode timing harness matching xtask's C++ bench_raw JSON schema.
+    /// Warm in-memory codec timing harness matching xtask's C++ bench_raw JSON schema.
     BenchRaw {
-        /// Raw misa77 library stream (.raw, without MSA7 container).
+        /// Raw misa77 library stream for decode (.raw, without MSA7 container).
         raw: PathBuf,
         /// Expected plaintext file for pre-timing byte-for-byte verification.
         plain: PathBuf,
@@ -104,6 +104,9 @@ enum Command {
         /// Minimum wall duration per pass in milliseconds.
         #[arg(long, default_value = "25")]
         min_pass_ms: u64,
+        /// Time encoding at this level instead of decoding the supplied raw stream.
+        #[arg(long)]
+        encode_level: Option<i32>,
     },
 }
 
@@ -178,7 +181,8 @@ fn run(cli: Cli) -> io::Result<()> {
             plain,
             passes,
             min_pass_ms,
-        } => cmd_bench_raw(&raw, &plain, passes.max(1), min_pass_ms.max(1)),
+            encode_level,
+        } => cmd_bench_raw(&raw, &plain, passes.max(1), min_pass_ms.max(1), encode_level),
     };
 
     #[cfg(feature = "tracy")]
@@ -475,10 +479,43 @@ fn cmd_inspect(input: &Path, raw: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn cmd_bench_raw(raw_path: &Path, plain_path: &Path, passes: usize, min_pass_ms: u64) -> io::Result<()> {
-    let raw = fs::read(raw_path)?;
+fn cmd_bench_raw(
+    raw_path: &Path,
+    plain_path: &Path,
+    passes: usize,
+    min_pass_ms: u64,
+    encode_level: Option<i32>,
+) -> io::Result<()> {
     let plain = fs::read(plain_path)?;
-    let hdr = Header::parse(&raw)?;
+    if let Some(level) = encode_level {
+        let level = Level::from_i32(level)?;
+        let cfg = EncodeConfig { level };
+        let capacity = usize::try_from(compress_bound(plain.len() as u64, level)?)
+            .map_err(io::Error::other)?;
+        let mut compressed = vec![0xA5; capacity];
+        let written = encode_into(&plain, &mut compressed, cfg)?;
+        verify_bench_plain(
+            &compressed[..written],
+            &plain,
+            &mut vec![0; plain.len()],
+            &mut Decoder::new(),
+        )?;
+        return time_bench_raw(plain.len(), written, passes, min_pass_ms, || {
+            encode_into(black_box(&plain), black_box(&mut compressed), cfg).map_err(Into::into)
+        });
+    }
+
+    let raw = fs::read(raw_path)?;
+    let mut dst = vec![0xA5; plain.len()];
+    let mut decoder = Decoder::new();
+    verify_bench_plain(&raw, &plain, &mut dst, &mut decoder)?;
+    time_bench_raw(plain.len(), raw.len(), passes, min_pass_ms, || {
+        decoder.decode_into(black_box(&raw), black_box(&mut dst)).map_err(Into::into)
+    })
+}
+
+fn verify_bench_plain(raw: &[u8], plain: &[u8], dst: &mut [u8], decoder: &mut Decoder) -> io::Result<()> {
+    let hdr = Header::parse(raw)?;
     let n = hdr.uncompressed_len_usize()?;
     if n != plain.len() {
         return Err(io::Error::new(
@@ -487,25 +524,30 @@ fn cmd_bench_raw(raw_path: &Path, plain_path: &Path, passes: usize, min_pass_ms:
         ));
     }
 
-    // Pre-fault destination and verify exact decoded bytes once before timing.
-    let mut dst = vec![0xA5u8; n];
-    let mut decoder = Decoder::new();
-    let written = decoder.decode_into(&raw, &mut dst)?;
+    let written = decoder.decode_into(raw, dst)?;
     if written != n || dst != plain {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "pre-timing verification mismatch",
         ));
     }
+    Ok(())
+}
 
+fn time_bench_raw(
+    plain_bytes: usize,
+    compressed_bytes: usize,
+    passes: usize,
+    min_pass_ms: u64,
+    mut run_once: impl FnMut() -> io::Result<usize>,
+) -> io::Result<()> {
     // Calibrate repetitions so each pass lasts at least `min_pass_ms`.
     let target_ns = min_pass_ms.saturating_mul(1_000_000);
     let mut reps = 1usize;
     loop {
         let t0 = Instant::now();
         for _ in 0..reps {
-            let w = decoder.decode_into(black_box(&raw), black_box(&mut dst))?;
-            black_box(w);
+            black_box(run_once()?);
         }
         let elapsed = t0.elapsed().as_nanos() as u64;
         if elapsed >= target_ns || reps >= 1_000_000 {
@@ -514,17 +556,17 @@ fn cmd_bench_raw(raw_path: &Path, plain_path: &Path, passes: usize, min_pass_ms:
         reps = if elapsed == 0 {
             reps.saturating_mul(8)
         } else {
-            let scaled = ((reps as u128 * target_ns as u128) / elapsed as u128) as usize;
+            let scaled = ((reps as u128 * target_ns as u128) / elapsed as u128).min(1_000_000) as usize;
             scaled.max(reps + 1).min(reps.saturating_mul(8))
-        };
+        }
+        .min(1_000_000);
     }
 
     let mut pass_ns = Vec::with_capacity(passes);
     for _ in 0..passes {
         let t0 = Instant::now();
         for _ in 0..reps {
-            let w = decoder.decode_into(black_box(&raw), black_box(&mut dst))?;
-            black_box(w);
+            black_box(run_once()?);
         }
         let per_call = (t0.elapsed().as_nanos() / reps as u128) as u64;
         pass_ns.push(per_call.max(1));
@@ -535,7 +577,7 @@ fn cmd_bench_raw(raw_path: &Path, plain_path: &Path, passes: usize, min_pass_ms:
     let median_ns = sorted[sorted.len() / 2];
     let min_ns = sorted[0];
     let max_ns = *sorted.last().unwrap();
-    let median_mb_s = (plain.len() as f64) / (median_ns as f64) * 1_000.0; // decimal MB/s
+    let median_mb_s = (plain_bytes as f64) / (median_ns as f64) * 1_000.0; // decimal MB/s
 
     let impl_name = if cfg!(feature = "simd") {
         "rust-simd"
@@ -544,8 +586,8 @@ fn cmd_bench_raw(raw_path: &Path, plain_path: &Path, passes: usize, min_pass_ms:
     };
     let result = BenchRawResult {
         impl_name,
-        plain_bytes: plain.len(),
-        compressed_bytes: raw.len(),
+        plain_bytes,
+        compressed_bytes,
         reps_per_pass: reps,
         pass_ns,
         median_ns,
