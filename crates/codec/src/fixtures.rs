@@ -93,6 +93,34 @@ pub fn worked_ramp256_l3_raw() -> Vec<u8> {
     out
 }
 
+/// Exact 119-byte upstream Level-6 (Heavy, codebook S) raw stream for [`ramp256`]
+/// (documented in `design/port/codec0.gpt62a.md`).
+#[must_use]
+pub fn worked_ramp256_l6_raw() -> Vec<u8> {
+    let mut out = Vec::with_capacity(119);
+    // 8-byte header: n = 256, flags = 0x05 (Heavy, codebook S)
+    let hdr = 256u64 | (0x05u64 << 56);
+    out.extend_from_slice(&hdr.to_le_bytes());
+    // 9-byte block header: tok_cnt = 4, off_cnt = 1, lit_cnt = 97
+    out.extend_from_slice(&[4, 0, 0, 1, 0, 0, 97, 0, 0]);
+    // 4 command bytes in codebook S: L(64,0), S(1,15), R(0,128), R(0,16)
+    out.extend_from_slice(&[0x06, 0xaf, 0x13, 0x10]);
+    // 1 offset byte: 0x1f => dist = 33 + 31 = 64
+    out.push(0x1f);
+    // 64 literals for L(64,0): 00..3f
+    for b in 0..64u8 {
+        out.push(b);
+    }
+    // 1 literal for S(1,15): 00
+    out.push(0x00);
+    // 32 trailing literals: 20..3f
+    for b in 32..64u8 {
+        out.push(b);
+    }
+    debug_assert_eq!(out.len(), 119);
+    out
+}
+
 /// 65,536-byte 4-channel random walk (`walk[i] = walk[i-4] + {-1, 0, +1}`).
 #[must_use]
 pub fn walk64k() -> Vec<u8> {

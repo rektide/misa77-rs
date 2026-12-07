@@ -12,7 +12,7 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use misa77::{
-    DecodeConfig, Decoder, Format, Header, decode_into, light, unwrap_container_checked,
+    DecodeConfig, Decoder, Format, Header, decode_into, heavy, light, unwrap_container_checked,
 };
 use serde::Serialize;
 use tempfile::NamedTempFile;
@@ -266,35 +266,76 @@ fn cmd_inspect(input: &Path, raw: bool) -> io::Result<()> {
     println!("stream:          {} B ({ratio:.2}%)", stream.len());
     println!("small_mode:      {}", hdr.is_small());
 
-    if hdr.format == Format::Light {
-        let stats = light::inspect_stream(stream)?;
-        let kib = (stats.uncompressed_len as f64) / 1024.0;
-        let seq_per_kib = if kib > 0.0 {
-            (stats.sequences as f64) / kib
-        } else {
-            0.0
-        };
-        let mean_lit = if stats.sequences > 0 {
-            (stats.total_seq_literals as f64) / (stats.sequences as f64)
-        } else {
-            0.0
-        };
-        let mean_match = if stats.sequences > 0 {
-            (stats.total_match_bytes as f64) / (stats.sequences as f64)
-        } else {
-            0.0
-        };
-        println!("suffix_len:      {} B", stats.suffix_len);
-        println!("control_bytes:   {} B", stats.control_bytes);
-        println!("literal_bytes:   {} B", stats.literal_bytes);
-        println!("sequences:       {} ({seq_per_kib:.2} / KiB)", stats.sequences);
-        println!("ext_lit_seqs:    {}", stats.extended_literal_sequences);
-        println!("mean_lit_len:    {mean_lit:.2} B");
-        println!("mean_match_len:  {mean_match:.2} B");
-        println!(
-            "distance_range:  {}..={}",
-            stats.min_distance, stats.max_distance
-        );
+    match hdr.format {
+        Format::Light => {
+            let stats = light::inspect_stream(stream)?;
+            let kib = (stats.uncompressed_len as f64) / 1024.0;
+            let seq_per_kib = if kib > 0.0 {
+                (stats.sequences as f64) / kib
+            } else {
+                0.0
+            };
+            let mean_lit = if stats.sequences > 0 {
+                (stats.total_seq_literals as f64) / (stats.sequences as f64)
+            } else {
+                0.0
+            };
+            let mean_match = if stats.sequences > 0 {
+                (stats.total_match_bytes as f64) / (stats.sequences as f64)
+            } else {
+                0.0
+            };
+            println!("suffix_len:      {} B", stats.suffix_len);
+            println!("control_bytes:   {} B", stats.control_bytes);
+            println!("literal_bytes:   {} B", stats.literal_bytes);
+            println!("sequences:       {} ({seq_per_kib:.2} / KiB)", stats.sequences);
+            println!("ext_lit_seqs:    {}", stats.extended_literal_sequences);
+            println!("mean_lit_len:    {mean_lit:.2} B");
+            println!("mean_match_len:  {mean_match:.2} B");
+            println!(
+                "distance_range:  {}..={}",
+                stats.min_distance, stats.max_distance
+            );
+        }
+        Format::Heavy(_) => {
+            let stats = heavy::inspect_stream(stream)?;
+            let kib = (stats.uncompressed_len as f64) / 1024.0;
+            let tok_per_kib = if kib > 0.0 {
+                (stats.tokens as f64) / kib
+            } else {
+                0.0
+            };
+            let mean_lit = if stats.tokens > 0 {
+                (stats.total_cmd_literals as f64) / (stats.tokens as f64)
+            } else {
+                0.0
+            };
+            let mean_match = if stats.tokens > 0 {
+                (stats.total_match_bytes as f64) / (stats.tokens as f64)
+            } else {
+                0.0
+            };
+            println!("blocks:          {}", stats.blocks);
+            println!("cmd_bytes:       {} B", stats.cmd_bytes);
+            println!("off_bytes:       {} B", stats.off_bytes);
+            println!("lit_bytes:       {} B", stats.lit_bytes);
+            println!(
+                "tokens:          {} ({tok_per_kib:.2} / KiB, small={}, big={})",
+                stats.tokens, stats.small_tokens, stats.big_tokens
+            );
+            println!(
+                "kinds:           L={} R={} S={} N={} F={}",
+                stats.kind_l, stats.kind_r, stats.kind_s, stats.kind_n, stats.kind_f
+            );
+            println!("mean_lit_len:    {mean_lit:.2} B");
+            println!("mean_match_len:  {mean_match:.2} B");
+            println!("trailing_lits:   {} B", stats.total_trailing_literals);
+            println!(
+                "distance_range:  {}..={}",
+                stats.min_distance, stats.max_distance
+            );
+        }
+        Format::Entropy => {}
     }
     Ok(())
 }

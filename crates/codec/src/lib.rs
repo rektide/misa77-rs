@@ -27,12 +27,14 @@ macro_rules! zone {
     };
 }
 
+pub mod codebook;
 mod codec;
 mod copy;
 mod error;
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]
 pub mod fixtures;
+pub mod heavy;
 #[cfg(feature = "std")]
 pub mod io;
 pub mod light;

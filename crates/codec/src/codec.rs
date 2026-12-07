@@ -7,18 +7,19 @@ use alloc::vec::Vec;
 use crate::wire::DecodeConfig;
 use crate::{
     error::Error,
-    light,
+    heavy, light,
     wire::{Format, Header, unwrap_container_checked},
 };
 
 /// Decode a raw `misa77` stream into `dst`, returning the exact byte count written.
 ///
-/// For Light (and future Heavy) streams this performs zero heap allocation.
+/// For Light and Heavy streams this performs zero heap allocation.
 pub fn decode_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
     crate::zone!("misa77.decompress");
     let hdr = Header::parse(src)?;
     match hdr.format {
         Format::Light => light::decode_into(src, dst),
+        Format::Heavy(_) => heavy::decode_into(src, dst),
         other => Err(Error::UnsupportedFormat(other)),
     }
 }

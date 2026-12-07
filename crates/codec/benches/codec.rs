@@ -80,7 +80,7 @@ fn parse_levels_filter() -> Vec<u8> {
                 .collect::<Vec<_>>()
         })
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| vec![1, 2, 3, 4, 5])
+        .unwrap_or_else(|| vec![1, 2, 3, 4, 5, 6])
 }
 
 fn bench_custom_corpus(c: &mut Criterion, levels_filter: &[u8]) {

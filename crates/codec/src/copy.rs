@@ -15,7 +15,6 @@ pub(crate) fn copy_match_non_overlapping(dst: &mut [u8], out: usize, dist: usize
 ///
 /// Semantically identical to `for i in 0..len { dst[out + i] = dst[out + i - dist]; }`,
 /// using chunked `copy_within` of at most `dist` bytes per step.
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn copy_match_overlap(dst: &mut [u8], mut out: usize, dist: usize, mut len: usize) {
     debug_assert!(dist > 0 && dist <= out);
