@@ -13,7 +13,7 @@ use crate::{
         S_O2L, S_O3H, S_O3L, S_O3M, STREAM_CNT, SUFFIX_SIZE,
         huffman::{self, DecodeTable},
         offset::{count_new_commands, flags_ok, merge_offsets_scalar},
-        transform::{delta_restore_block_scalar, sub_copy_scalar},
+        transform::{delta_restore_block, delta_restore_block_scalar, sub_copy_scalar},
     },
     error::{CorruptKind, Error},
     wire::{Format, HEADER_SIZE, Header},
@@ -683,7 +683,11 @@ fn decode_coded_block<const FAST: bool>(
 
     if (mode & MODE_DELTA) != 0 {
         crate::zone!("entropy.decode.delta_restore");
-        delta_restore_block_scalar(dst, bs, be, &src[strides_range]);
+        if FAST {
+            delta_restore_block(dst, bs, be, &src[strides_range]);
+        } else {
+            delta_restore_block_scalar(dst, bs, be, &src[strides_range]);
+        }
     }
 
     Ok(p)
