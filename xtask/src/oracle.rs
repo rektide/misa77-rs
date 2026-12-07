@@ -536,38 +536,45 @@ pub(crate) fn run_interop(
     let mut rust_to_cpp_on = 0usize;
     let mut rust_to_cpp_off = 0usize;
 
-    let verify_rust_encode_l3 = |label: &str,
-                                 plain_path: &Path,
-                                 expected: &[u8],
-                                 on_cnt: &mut usize,
-                                 off_cnt: &mut usize|
-     -> Result<()> {
-        let rs_cont = tmp.path().join(format!("rs_{label}.l3.misa77"));
-        let on_out = tmp.path().join(format!("rs_{label}.l3.asm_on.out"));
-        let off_out = tmp.path().join(format!("rs_{label}.l3.asm_off.out"));
+    let is_rust_encode_level = |level: u8| matches!(level, 1..=5);
 
-        cmd!(sh, "{rust_cli} compress -l 3 -f {plain_path} -o {rs_cont}")
-            .quiet()
-            .run()
-            .with_context(|| format!("Rust CLI failed compressing {label} L3"))?;
+    let verify_rust_encode = |level: u8,
+                              label: &str,
+                              plain_path: &Path,
+                              expected: &[u8],
+                              on_cnt: &mut usize,
+                              off_cnt: &mut usize|
+     -> Result<()> {
+        let lv_str = level.to_string();
+        let rs_cont = tmp.path().join(format!("rs_{label}.l{level}.misa77"));
+        let on_out = tmp.path().join(format!("rs_{label}.l{level}.asm_on.out"));
+        let off_out = tmp.path().join(format!("rs_{label}.l{level}.asm_off.out"));
+
+        cmd!(
+            sh,
+            "{rust_cli} compress -l {lv_str} -f {plain_path} -o {rs_cont}"
+        )
+        .quiet()
+        .run()
+        .with_context(|| format!("Rust CLI failed compressing {label} L{level}"))?;
 
         cmd!(sh, "{misa_on} decompress -f {rs_cont} -o {on_out}")
             .quiet()
             .run()
-            .with_context(|| format!("C++ ASM=ON failed decoding Rust {label} L3"))?;
+            .with_context(|| format!("C++ ASM=ON failed decoding Rust {label} L{level}"))?;
         ensure!(
             fs::read(&on_out)? == expected,
-            "byte mismatch: C++ ASM=ON decoded Rust {label} L3"
+            "byte mismatch: C++ ASM=ON decoded Rust {label} L{level}"
         );
         *on_cnt += 1;
 
         cmd!(sh, "{misa_off} decompress -f {rs_cont} -o {off_out}")
             .quiet()
             .run()
-            .with_context(|| format!("C++ ASM=OFF failed decoding Rust {label} L3"))?;
+            .with_context(|| format!("C++ ASM=OFF failed decoding Rust {label} L{level}"))?;
         ensure!(
             fs::read(&off_out)? == expected,
-            "byte mismatch: C++ ASM=OFF decoded Rust {label} L3"
+            "byte mismatch: C++ ASM=OFF decoded Rust {label} L{level}"
         );
         *off_cnt += 1;
         Ok(())
@@ -592,15 +599,17 @@ pub(crate) fn run_interop(
                 spec.name
             );
             cpp_to_rust += 1;
-        }
-        if rust_encode && levels.contains(&3) {
-            verify_rust_encode_l3(
-                spec.name,
-                &plain_path,
-                &expected,
-                &mut rust_to_cpp_on,
-                &mut rust_to_cpp_off,
-            )?;
+
+            if rust_encode && is_rust_encode_level(level) {
+                verify_rust_encode(
+                    level,
+                    spec.name,
+                    &plain_path,
+                    &expected,
+                    &mut rust_to_cpp_on,
+                    &mut rust_to_cpp_off,
+                )?;
+            }
         }
     }
 
@@ -608,6 +617,7 @@ pub(crate) fn run_interop(
         let plain = fixtures::edge_payload(sz, 0x5151_7777);
         let plain_path = tmp.path().join(format!("edge_{sz}.bin"));
         fs::write(&plain_path, &plain)?;
+        let label = format!("edge_{sz}");
         for &level in levels {
             let cont_path = tmp.path().join(format!("edge_{sz}.l{level}.misa77"));
             let out_path = tmp.path().join(format!("edge_{sz}.l{level}.out"));
@@ -625,16 +635,17 @@ pub(crate) fn run_interop(
             let actual = fs::read(&out_path)?;
             ensure!(actual == plain, "byte mismatch on edge size {sz} L{level}");
             cpp_to_rust += 1;
-        }
-        if rust_encode && levels.contains(&3) {
-            let label = format!("edge_{sz}");
-            verify_rust_encode_l3(
-                &label,
-                &plain_path,
-                &plain,
-                &mut rust_to_cpp_on,
-                &mut rust_to_cpp_off,
-            )?;
+
+            if rust_encode && is_rust_encode_level(level) {
+                verify_rust_encode(
+                    level,
+                    &label,
+                    &plain_path,
+                    &plain,
+                    &mut rust_to_cpp_on,
+                    &mut rust_to_cpp_off,
+                )?;
+            }
         }
     }
 
