@@ -12,7 +12,10 @@ use crate::{
         MODE_SUB, MODE_SUB_DELTA, PREFIX_SIZE, RAW_SIZE, S_CMD, S_F1, S_F2, S_LIT, S_O1, S_O2H,
         S_O2L, S_O3H, S_O3L, S_O3M, STREAM_CNT, SUFFIX_SIZE,
         huffman::{self, DecodeTable},
-        offset::{count_new_commands, flags_ok, merge_offsets_scalar},
+        offset::{
+            count_new_commands, flags_ok, merge_offsets_scalar, merge_offsets_with_scratch,
+            merge_tmp_len,
+        },
         transform::{delta_restore_block, delta_restore_block_scalar, sub_copy_scalar},
     },
     error::{CorruptKind, Error},
@@ -35,6 +38,7 @@ pub struct EntropyScratch {
     pub(crate) cmd: Vec<u8>,
     pub(crate) lit: Vec<u8>,
     pub(crate) planes: Vec<u8>,
+    pub(crate) merge_tmp: Vec<u8>,
     pub(crate) offsets: Vec<u32>,
 }
 
@@ -48,6 +52,7 @@ impl EntropyScratch {
             cmd: Vec::new(),
             lit: Vec::new(),
             planes: Vec::new(),
+            merge_tmp: Vec::new(),
             offsets: Vec::new(),
         }
     }
@@ -578,8 +583,15 @@ fn decode_coded_block<const FAST: bool>(
             return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
         }
 
+        if FAST && o2_cnt > 0 && o3_cnt > 0 {
+            let need = merge_tmp_len(wide_cnt);
+            if scratch.merge_tmp.len() < need {
+                scratch.merge_tmp.resize(need, 0);
+            }
+        }
+
         // Extract immutable plane slices via local bindings on individual scratch fields
-        // so `scratch.offsets` can be mutably borrowed simultaneously.
+        // so `scratch.offsets` and `scratch.merge_tmp` can be mutably borrowed simultaneously.
         let slice_of = |loc: StreamLoc| -> &[u8] {
             match loc {
                 StreamLoc::Src(s, e) => &src[s..e],
@@ -588,17 +600,32 @@ fn decode_coded_block<const FAST: bool>(
                 StreamLoc::ScratchPlane(s, e) => &scratch.planes[s..e],
             }
         };
-        let md = merge_offsets_scalar(
-            slice_of(locs[S_O1]),
-            slice_of(locs[S_O2L]),
-            slice_of(locs[S_O2H]),
-            slice_of(locs[S_O3L]),
-            slice_of(locs[S_O3M]),
-            slice_of(locs[S_O3H]),
-            slice_of(locs[S_F1]),
-            slice_of(locs[S_F2]),
-            &mut scratch.offsets[..off_cnt],
-        );
+        let md = if FAST {
+            merge_offsets_with_scratch(
+                slice_of(locs[S_O1]),
+                slice_of(locs[S_O2L]),
+                slice_of(locs[S_O2H]),
+                slice_of(locs[S_O3L]),
+                slice_of(locs[S_O3M]),
+                slice_of(locs[S_O3H]),
+                slice_of(locs[S_F1]),
+                slice_of(locs[S_F2]),
+                &mut scratch.merge_tmp,
+                &mut scratch.offsets[..off_cnt],
+            )
+        } else {
+            merge_offsets_scalar(
+                slice_of(locs[S_O1]),
+                slice_of(locs[S_O2L]),
+                slice_of(locs[S_O2H]),
+                slice_of(locs[S_O3L]),
+                slice_of(locs[S_O3M]),
+                slice_of(locs[S_O3H]),
+                slice_of(locs[S_F1]),
+                slice_of(locs[S_F2]),
+                &mut scratch.offsets[..off_cnt],
+            )
+        };
         scratch.offsets[off_cnt] = INITIAL_DIS as u32;
         md
     };

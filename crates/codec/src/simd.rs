@@ -4,11 +4,11 @@
 //! `fearless_simd::dispatch!`, never per row or per candidate.
 
 #[cfg(feature = "alloc")]
-use fearless_simd::{Level, dispatch, u8x16};
+use fearless_simd::{Level, dispatch, u8x16, u32x4};
 use fearless_simd::{prelude::*, u8x32, u32x8};
 
 #[cfg(feature = "alloc")]
-use crate::entropy::{CELL_SIZE, transform::delta_restore_cell_scalar};
+use crate::entropy::{CELL_SIZE, MIN_DIS, transform::delta_restore_cell_scalar};
 
 /// Number of 32-bit slots in a Level-3 cache-line bucket row.
 pub const ROW_WID: usize = 16;
@@ -558,6 +558,1005 @@ fearless_simd::kernel!(
 #[cfg(feature = "alloc")]
 pub use delta::delta_restore_block;
 
+#[cfg(feature = "alloc")]
+mod offset_merge {
+    use super::*;
+
+    /// Compact 2.25 KiB AVX2 expand table: for each flag byte `f`, `mask64[f]` holds 8 byte
+    /// indices where byte `k` is the rank of set bit `k` (or `0x80` if bit `k` is clear),
+    /// and `cnt[f]` is the popcount of `f`.
+    #[repr(align(64))]
+    struct ExpandAvx2 {
+        mask64: [u64; 256],
+        cnt: [u8; 256],
+    }
+
+    static EXPAND_AVX2: ExpandAvx2 = {
+        let mut mask64 = [0u64; 256];
+        let mut cnt = [0u8; 256];
+        let mut f = 0usize;
+        while f < 256 {
+            let mut rank = 0u8;
+            let mut packed = 0u64;
+            let mut k = 0usize;
+            while k < 8 {
+                let lane = if ((f >> k) & 1) != 0 {
+                    let r = rank;
+                    rank += 1;
+                    r
+                } else {
+                    0x80
+                };
+                packed |= (lane as u64) << (8 * k);
+                k += 1;
+            }
+            mask64[f] = packed;
+            cnt[f] = rank;
+            f += 1;
+        }
+        ExpandAvx2 { mask64, cnt }
+    };
+
+    /// 16-byte expand masks (upper 8 bytes = `0x80`) for portable `swizzle_dyn_precise_u8x16`.
+    static EXPAND_MASK16: [[u8; 16]; 256] = {
+        let mut table = [[0x80u8; 16]; 256];
+        let mut f = 0usize;
+        while f < 256 {
+            let mut rank = 0u8;
+            let mut k = 0usize;
+            while k < 8 {
+                if ((f >> k) & 1) != 0 {
+                    table[f][k] = rank;
+                    rank += 1;
+                }
+                k += 1;
+            }
+            f += 1;
+        }
+        table
+    };
+
+    #[inline(always)]
+    fn load8_safe(slice: &[u8], pos: usize) -> u64 {
+        if pos + 8 <= slice.len() {
+            u64::from_le_bytes(slice[pos..pos + 8].try_into().unwrap())
+        } else {
+            let mut buf = [0u8; 8];
+            let rem = slice.len() - pos;
+            buf[..rem].copy_from_slice(&slice[pos..]);
+            u64::from_le_bytes(buf)
+        }
+    }
+
+    #[inline(always)]
+    fn load16_low8_safe(slice: &[u8], pos: usize) -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        let rem = (slice.len() - pos).min(8);
+        buf[..rem].copy_from_slice(&slice[pos..pos + rem]);
+        buf
+    }
+
+    /// Merge split 1/2/3-byte Entropy offset planes using runtime-dispatched SIMD.
+    ///
+    /// Dispatches ONCE per block (never per flag byte or per offset).
+    /// Must remain bit-for-bit identical to [`crate::entropy::offset::merge_offsets_scalar`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_offsets_with_scratch(
+        o1: &[u8],
+        o2l: &[u8],
+        o2h: &[u8],
+        o3l: &[u8],
+        o3m: &[u8],
+        o3h: &[u8],
+        f1: &[u8],
+        f2: &[u8],
+        tmp: &mut [u8],
+        out: &mut [u32],
+    ) -> u32 {
+        let off_cnt = o1.len() + o2l.len() + o3l.len();
+        if off_cnt == 0 {
+            return 0;
+        }
+        let level = Level::new();
+
+        #[cfg(target_arch = "x86_64")]
+        if let Some(avx2) = level.as_avx2() {
+            return merge_offsets_avx2(avx2, o1, o2l, o2h, o3l, o3m, o3h, f1, f2, tmp, out);
+        }
+
+        if is_sse2_or_fallback(level) {
+            return crate::entropy::offset::merge_offsets_portable_with_scratch(
+                o1, o2l, o2h, o3l, o3m, o3h, f1, f2, tmp, out,
+            );
+        }
+
+        dispatch!(
+            level,
+            simd => merge_offsets_generic(simd, o1, o2l, o2h, o3l, o3m, o3h, f1, f2, tmp, out)
+        )
+    }
+
+    #[inline(always)]
+    fn is_sse2_or_fallback(level: Level) -> bool {
+        if level.is_fallback() {
+            return true;
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            matches!(level, Level::Sse2(_))
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+
+    /// Generic `S: Simd` offset merge for SSE4.2, NEON, and WASM SIMD128 tiers.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn merge_offsets_generic<S: Simd>(
+        simd: S,
+        o1: &[u8],
+        o2l: &[u8],
+        o2h: &[u8],
+        o3l: &[u8],
+        o3m: &[u8],
+        o3h: &[u8],
+        f1: &[u8],
+        f2: &[u8],
+        tmp: &mut [u8],
+        out: &mut [u32],
+    ) -> u32 {
+        let o1_cnt = o1.len();
+        let o2_cnt = o2l.len();
+        let o3_cnt = o3l.len();
+        let wide_cnt = o2_cnt + o3_cnt;
+        let off_cnt = o1_cnt + wide_cnt;
+        if off_cnt == 0 {
+            return 0;
+        }
+
+        // Pure 1-byte fast path.
+        if wide_cnt == 0 {
+            return widen1_generic(simd, o1, &mut out[..off_cnt]);
+        }
+        // Pure 2-byte fast path.
+        if o1_cnt == 0 && o3_cnt == 0 {
+            return widen2_generic(simd, o2l, o2h, &mut out[..off_cnt]);
+        }
+        // Pure 3-byte fast path.
+        if o1_cnt == 0 && o2_cnt == 0 {
+            return widen3_generic(simd, o3l, o3m, o3h, &mut out[..off_cnt]);
+        }
+
+        if o3_cnt == 0 {
+            return merge_1_2_generic(simd, o1, o2l, o2h, f1, &mut out[..off_cnt]);
+        }
+
+        let (wide_l, wide_m, wide_h): (&[u8], &[u8], &[u8]) = if o2_cnt == 0 {
+            (o3l, o3m, o3h)
+        } else {
+            let (tmp_l, rest) = tmp.split_at_mut(wide_cnt);
+            let (tmp_m, rest) = rest.split_at_mut(wide_cnt);
+            let tmp_h = &mut rest[..wide_cnt];
+            merge_2_3_planes_generic(simd, o2l, o2h, o3l, o3m, o3h, f2, tmp_l, tmp_m, tmp_h);
+            (tmp_l, tmp_m, tmp_h)
+        };
+
+        if o1_cnt == 0 {
+            widen3_generic(simd, wide_l, wide_m, wide_h, &mut out[..off_cnt])
+        } else {
+            merge_1_wide3_generic(simd, o1, wide_l, wide_m, wide_h, f1, &mut out[..off_cnt])
+        }
+    }
+
+    #[inline(always)]
+    fn hmax_u32x4<S: Simd>(v: u32x4<S>) -> u32 {
+        let arr: [u32; 4] = v.into();
+        arr[0].max(arr[1]).max(arr[2]).max(arr[3])
+    }
+
+    #[inline(always)]
+    fn widen1_generic<S: Simd>(simd: S, o1: &[u8], out: &mut [u32]) -> u32 {
+        let min_dis_v = u32x4::splat(simd, MIN_DIS as u32);
+        let mut max0 = u32x4::splat(simd, 0);
+        let mut max1 = u32x4::splat(simd, 0);
+        let mut i = 0usize;
+        let len = o1.len();
+        while i + 8 <= len {
+            let v8 = u8x16::from_slice(simd, &load16_low8_safe(o1, i));
+            let (lo16, _) = simd.widen_u8x16(v8);
+            let (d0, d1) = simd.widen_u16x8(lo16);
+            let d0 = d0 + min_dis_v;
+            let d1 = d1 + min_dis_v;
+            max0 = max0.max(d0);
+            max1 = max1.max(d1);
+            d0.store_slice(&mut out[i..i + 4]);
+            d1.store_slice(&mut out[i + 4..i + 8]);
+            i += 8;
+        }
+        let mut max_dist = hmax_u32x4(max0.max(max1));
+        while i < len {
+            let d = o1[i] as u32 + MIN_DIS as u32;
+            out[i] = d;
+            max_dist = max_dist.max(d);
+            i += 1;
+        }
+        max_dist
+    }
+
+    #[inline(always)]
+    fn widen2_generic<S: Simd>(simd: S, o2l: &[u8], o2h: &[u8], out: &mut [u32]) -> u32 {
+        let min_dis_v = u32x4::splat(simd, MIN_DIS as u32);
+        let mut max0 = u32x4::splat(simd, 0);
+        let mut max1 = u32x4::splat(simd, 0);
+        let mut i = 0usize;
+        let len = o2l.len();
+        while i + 8 <= len {
+            let vl = u8x16::from_slice(simd, &load16_low8_safe(o2l, i));
+            let vh = u8x16::from_slice(simd, &load16_low8_safe(o2h, i));
+            let (l16, _) = simd.widen_u8x16(vl);
+            let (h16, _) = simd.widen_u8x16(vh);
+            let v16 = l16 | simd.shl_u16x8(h16, 8);
+            let (d0, d1) = simd.widen_u16x8(v16);
+            let d0 = d0 + min_dis_v;
+            let d1 = d1 + min_dis_v;
+            max0 = max0.max(d0);
+            max1 = max1.max(d1);
+            d0.store_slice(&mut out[i..i + 4]);
+            d1.store_slice(&mut out[i + 4..i + 8]);
+            i += 8;
+        }
+        let mut max_dist = hmax_u32x4(max0.max(max1));
+        while i < len {
+            let d = ((o2l[i] as u32) | ((o2h[i] as u32) << 8)) + MIN_DIS as u32;
+            out[i] = d;
+            max_dist = max_dist.max(d);
+            i += 1;
+        }
+        max_dist
+    }
+
+    #[inline(always)]
+    fn widen3_generic<S: Simd>(
+        simd: S,
+        l: &[u8],
+        m: &[u8],
+        h: &[u8],
+        out: &mut [u32],
+    ) -> u32 {
+        let min_dis_v = u32x4::splat(simd, MIN_DIS as u32);
+        let mut max0 = u32x4::splat(simd, 0);
+        let mut max1 = u32x4::splat(simd, 0);
+        let mut i = 0usize;
+        let len = l.len();
+        while i + 8 <= len {
+            let vl = u8x16::from_slice(simd, &load16_low8_safe(l, i));
+            let vm = u8x16::from_slice(simd, &load16_low8_safe(m, i));
+            let vh = u8x16::from_slice(simd, &load16_low8_safe(h, i));
+            let (l16, _) = simd.widen_u8x16(vl);
+            let (m16, _) = simd.widen_u8x16(vm);
+            let (h16, _) = simd.widen_u8x16(vh);
+            let lm16 = l16 | simd.shl_u16x8(m16, 8);
+            let (lm0, lm1) = simd.widen_u16x8(lm16);
+            let (h0, h1) = simd.widen_u16x8(h16);
+            let d0 = (lm0 | simd.shl_u32x4(h0, 16)) + min_dis_v;
+            let d1 = (lm1 | simd.shl_u32x4(h1, 16)) + min_dis_v;
+            max0 = max0.max(d0);
+            max1 = max1.max(d1);
+            d0.store_slice(&mut out[i..i + 4]);
+            d1.store_slice(&mut out[i + 4..i + 8]);
+            i += 8;
+        }
+        let mut max_dist = hmax_u32x4(max0.max(max1));
+        while i < len {
+            let d =
+                ((l[i] as u32) | ((m[i] as u32) << 8) | ((h[i] as u32) << 16)) + MIN_DIS as u32;
+            out[i] = d;
+            max_dist = max_dist.max(d);
+            i += 1;
+        }
+        max_dist
+    }
+
+    #[inline(always)]
+    fn merge_1_2_generic<S: Simd>(
+        simd: S,
+        o1: &[u8],
+        o2l: &[u8],
+        o2h: &[u8],
+        f1: &[u8],
+        out: &mut [u32],
+    ) -> u32 {
+        let off_cnt = out.len();
+        let min_dis_v = u32x4::splat(simd, MIN_DIS as u32);
+        let mut max0 = u32x4::splat(simd, 0);
+        let mut max1 = u32x4::splat(simd, 0);
+        let mut i = 0usize;
+        let mut i1 = 0usize;
+        let mut i2 = 0usize;
+
+        while i + 8 <= off_cnt && i1 < o1.len() && i2 < o2l.len() {
+            let f = f1[i >> 3] as usize;
+            let ones = EXPAND_AVX2.cnt[f] as usize;
+            let m_wide = u8x16::from_slice(simd, &EXPAND_MASK16[f]);
+            let m_o1 = u8x16::from_slice(simd, &EXPAND_MASK16[f ^ 0xFF]);
+            let v_o1 = u8x16::from_slice(simd, &load16_low8_safe(o1, i1));
+            let v_o2l = u8x16::from_slice(simd, &load16_low8_safe(o2l, i2));
+            let v_o2h = u8x16::from_slice(simd, &load16_low8_safe(o2h, i2));
+
+            let lo_b = simd.swizzle_dyn_precise_u8x16(v_o1, m_o1)
+                | simd.swizzle_dyn_precise_u8x16(v_o2l, m_wide);
+            let hi_b = simd.swizzle_dyn_precise_u8x16(v_o2h, m_wide);
+            let (l16, _) = simd.widen_u8x16(lo_b);
+            let (h16, _) = simd.widen_u8x16(hi_b);
+            let v16 = l16 | simd.shl_u16x8(h16, 8);
+            let (d0, d1) = simd.widen_u16x8(v16);
+            let d0 = d0 + min_dis_v;
+            let d1 = d1 + min_dis_v;
+            max0 = max0.max(d0);
+            max1 = max1.max(d1);
+            d0.store_slice(&mut out[i..i + 4]);
+            d1.store_slice(&mut out[i + 4..i + 8]);
+            i1 += 8 - ones;
+            i2 += ones;
+            i += 8;
+        }
+
+        let mut max_dist = hmax_u32x4(max0.max(max1));
+        if i < off_cnt {
+            if i1 == o1.len() {
+                max_dist = max_dist.max(widen2_generic(simd, &o2l[i2..], &o2h[i2..], &mut out[i..]));
+            } else if i2 == o2l.len() {
+                max_dist = max_dist.max(widen1_generic(simd, &o1[i1..], &mut out[i..]));
+            } else {
+                while i < off_cnt {
+                    let b1 = (f1[i >> 3] >> (i & 7)) & 1;
+                    let v = if b1 == 0 {
+                        let val = o1[i1] as u32;
+                        i1 += 1;
+                        val
+                    } else {
+                        let val = (o2l[i2] as u32) | ((o2h[i2] as u32) << 8);
+                        i2 += 1;
+                        val
+                    };
+                    let d = v + MIN_DIS as u32;
+                    out[i] = d;
+                    max_dist = max_dist.max(d);
+                    i += 1;
+                }
+            }
+        }
+        max_dist
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn merge_2_3_planes_generic<S: Simd>(
+        simd: S,
+        o2l: &[u8],
+        o2h: &[u8],
+        o3l: &[u8],
+        o3m: &[u8],
+        o3h: &[u8],
+        f2: &[u8],
+        tmp_l: &mut [u8],
+        tmp_m: &mut [u8],
+        tmp_h: &mut [u8],
+    ) {
+        let wide_cnt = tmp_l.len();
+        let mut w = 0usize;
+        let mut i2 = 0usize;
+        let mut i3 = 0usize;
+
+        while w + 8 <= wide_cnt && i2 < o2l.len() && i3 < o3l.len() {
+            let f = f2[w >> 3] as usize;
+            let ones = EXPAND_AVX2.cnt[f] as usize;
+            let m3 = u8x16::from_slice(simd, &EXPAND_MASK16[f]);
+            let m2 = u8x16::from_slice(simd, &EXPAND_MASK16[f ^ 0xFF]);
+
+            let v2l = u8x16::from_slice(simd, &load16_low8_safe(o2l, i2));
+            let v2h = u8x16::from_slice(simd, &load16_low8_safe(o2h, i2));
+            let v3l = u8x16::from_slice(simd, &load16_low8_safe(o3l, i3));
+            let v3m = u8x16::from_slice(simd, &load16_low8_safe(o3m, i3));
+            let v3h = u8x16::from_slice(simd, &load16_low8_safe(o3h, i3));
+
+            let bl = simd.swizzle_dyn_precise_u8x16(v2l, m2)
+                | simd.swizzle_dyn_precise_u8x16(v3l, m3);
+            let bm = simd.swizzle_dyn_precise_u8x16(v2h, m2)
+                | simd.swizzle_dyn_precise_u8x16(v3m, m3);
+            let bh = simd.swizzle_dyn_precise_u8x16(v3h, m3);
+
+            tmp_l[w..w + 8].copy_from_slice(&bl.as_slice()[..8]);
+            tmp_m[w..w + 8].copy_from_slice(&bm.as_slice()[..8]);
+            tmp_h[w..w + 8].copy_from_slice(&bh.as_slice()[..8]);
+
+            i2 += 8 - ones;
+            i3 += ones;
+            w += 8;
+        }
+
+        if w < wide_cnt {
+            if i3 == o3l.len() {
+                let rem = wide_cnt - w;
+                tmp_l[w..wide_cnt].copy_from_slice(&o2l[i2..i2 + rem]);
+                tmp_m[w..wide_cnt].copy_from_slice(&o2h[i2..i2 + rem]);
+                tmp_h[w..wide_cnt].fill(0);
+            } else if i2 == o2l.len() {
+                let rem = wide_cnt - w;
+                tmp_l[w..wide_cnt].copy_from_slice(&o3l[i3..i3 + rem]);
+                tmp_m[w..wide_cnt].copy_from_slice(&o3m[i3..i3 + rem]);
+                tmp_h[w..wide_cnt].copy_from_slice(&o3h[i3..i3 + rem]);
+            } else {
+                while w < wide_cnt {
+                    let b2 = (f2[w >> 3] >> (w & 7)) & 1;
+                    if b2 == 0 {
+                        tmp_l[w] = o2l[i2];
+                        tmp_m[w] = o2h[i2];
+                        tmp_h[w] = 0;
+                        i2 += 1;
+                    } else {
+                        tmp_l[w] = o3l[i3];
+                        tmp_m[w] = o3m[i3];
+                        tmp_h[w] = o3h[i3];
+                        i3 += 1;
+                    }
+                    w += 1;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn merge_1_wide3_generic<S: Simd>(
+        simd: S,
+        o1: &[u8],
+        wl: &[u8],
+        wm: &[u8],
+        wh: &[u8],
+        f1: &[u8],
+        out: &mut [u32],
+    ) -> u32 {
+        let off_cnt = out.len();
+        let min_dis_v = u32x4::splat(simd, MIN_DIS as u32);
+        let mut max0 = u32x4::splat(simd, 0);
+        let mut max1 = u32x4::splat(simd, 0);
+        let mut i = 0usize;
+        let mut i1 = 0usize;
+        let mut iw = 0usize;
+
+        while i + 8 <= off_cnt && i1 < o1.len() && iw < wl.len() {
+            let f = f1[i >> 3] as usize;
+            let ones = EXPAND_AVX2.cnt[f] as usize;
+            let m_w = u8x16::from_slice(simd, &EXPAND_MASK16[f]);
+            let m_o1 = u8x16::from_slice(simd, &EXPAND_MASK16[f ^ 0xFF]);
+
+            let v_o1 = u8x16::from_slice(simd, &load16_low8_safe(o1, i1));
+            let v_wl = u8x16::from_slice(simd, &load16_low8_safe(wl, iw));
+            let v_wm = u8x16::from_slice(simd, &load16_low8_safe(wm, iw));
+            let v_wh = u8x16::from_slice(simd, &load16_low8_safe(wh, iw));
+
+            let b0 = simd.swizzle_dyn_precise_u8x16(v_o1, m_o1)
+                | simd.swizzle_dyn_precise_u8x16(v_wl, m_w);
+            let b1 = simd.swizzle_dyn_precise_u8x16(v_wm, m_w);
+            let b2 = simd.swizzle_dyn_precise_u8x16(v_wh, m_w);
+
+            let (l16, _) = simd.widen_u8x16(b0);
+            let (m16, _) = simd.widen_u8x16(b1);
+            let (h16, _) = simd.widen_u8x16(b2);
+            let lm16 = l16 | simd.shl_u16x8(m16, 8);
+            let (lm0, lm1) = simd.widen_u16x8(lm16);
+            let (h0, h1) = simd.widen_u16x8(h16);
+            let d0 = (lm0 | simd.shl_u32x4(h0, 16)) + min_dis_v;
+            let d1 = (lm1 | simd.shl_u32x4(h1, 16)) + min_dis_v;
+            max0 = max0.max(d0);
+            max1 = max1.max(d1);
+            d0.store_slice(&mut out[i..i + 4]);
+            d1.store_slice(&mut out[i + 4..i + 8]);
+
+            i1 += 8 - ones;
+            iw += ones;
+            i += 8;
+        }
+
+        let mut max_dist = hmax_u32x4(max0.max(max1));
+        if i < off_cnt {
+            if i1 == o1.len() {
+                max_dist = max_dist.max(widen3_generic(
+                    simd,
+                    &wl[iw..],
+                    &wm[iw..],
+                    &wh[iw..],
+                    &mut out[i..],
+                ));
+            } else if iw == wl.len() {
+                max_dist = max_dist.max(widen1_generic(simd, &o1[i1..], &mut out[i..]));
+            } else {
+                while i < off_cnt {
+                    let b1 = (f1[i >> 3] >> (i & 7)) & 1;
+                    let v = if b1 == 0 {
+                        let val = o1[i1] as u32;
+                        i1 += 1;
+                        val
+                    } else {
+                        let val = (wl[iw] as u32)
+                            | ((wm[iw] as u32) << 8)
+                            | ((wh[iw] as u32) << 16);
+                        iw += 1;
+                        val
+                    };
+                    let d = v + MIN_DIS as u32;
+                    out[i] = d;
+                    max_dist = max_dist.max(d);
+                    i += 1;
+                }
+            }
+        }
+        max_dist
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fearless_simd::kernel!(
+        /// AVX2 offset-width flag merge: 8 offsets/iter via 256-entry `pshufb` expand LUT
+        /// and `vpmovzxbd` widening, plus direct 1B/2B/3B widen fast paths.
+        #[allow(clippy::too_many_arguments)]
+        fn merge_offsets_avx2(
+            simd: Avx2,
+            o1: &[u8],
+            o2l: &[u8],
+            o2h: &[u8],
+            o3l: &[u8],
+            o3m: &[u8],
+            o3h: &[u8],
+            f1: &[u8],
+            f2: &[u8],
+            tmp: &mut [u8],
+            out: &mut [u32],
+        ) -> u32 {
+            use core::arch::x86_64::{
+                __m256i, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_cvtsi128_si64, _mm_max_epu32,
+                _mm_or_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm256_add_epi32,
+                _mm256_castsi256_si128, _mm256_cvtepu8_epi32, _mm256_extracti128_si256,
+                _mm256_max_epu32, _mm256_or_si256, _mm256_set1_epi32, _mm256_setzero_si256,
+                _mm256_slli_epi32,
+            };
+
+            let o1_cnt = o1.len();
+            let o2_cnt = o2l.len();
+            let o3_cnt = o3l.len();
+            let wide_cnt = o2_cnt + o3_cnt;
+            let off_cnt = o1_cnt + wide_cnt;
+            if off_cnt == 0 {
+                return 0;
+            }
+            let out = &mut out[..off_cnt];
+            let min_dis_v = _mm256_set1_epi32(MIN_DIS as i32);
+
+            macro_rules! hmax_ymm {
+                ($v:expr) => {{
+                    let hi = _mm256_extracti128_si256::<1>($v);
+                    let m = _mm_max_epu32(_mm256_castsi256_si128($v), hi);
+                    let m = _mm_max_epu32(m, _mm_shuffle_epi32::<0x4E>(m));
+                    let m = _mm_max_epu32(m, _mm_shuffle_epi32::<0xB1>(m));
+                    _mm_cvtsi128_si32(m) as u32
+                }};
+            }
+
+            macro_rules! widen1_avx2 {
+                ($src:expr, $dst:expr) => {{
+                    let src: &[u8] = $src;
+                    let dst: &mut [u32] = $dst;
+                    let mut max_v = _mm256_setzero_si256();
+                    let (src_chunks, src_rem) = src.as_chunks::<8>();
+                    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<8>();
+                    for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+                        let raw = _mm_cvtsi64_si128(u64::from_le_bytes(*sc) as i64);
+                        let dist = _mm256_add_epi32(_mm256_cvtepu8_epi32(raw), min_dis_v);
+                        max_v = _mm256_max_epu32(max_v, dist);
+                        let v: u32x8<_> = dist.simd_into(simd);
+                        *dc = v.into();
+                    }
+                    let mut max_d = hmax_ymm!(max_v);
+                    for (&b, slot) in src_rem.iter().zip(dst_rem.iter_mut()) {
+                        let d = b as u32 + MIN_DIS as u32;
+                        *slot = d;
+                        max_d = max_d.max(d);
+                    }
+                    max_d
+                }};
+            }
+
+            macro_rules! widen2_avx2 {
+                ($sl:expr, $sh:expr, $dst:expr) => {{
+                    let sl: &[u8] = $sl;
+                    let sh: &[u8] = $sh;
+                    let dst: &mut [u32] = $dst;
+                    let mut max_v = _mm256_setzero_si256();
+                    let (cl, rl) = sl.as_chunks::<8>();
+                    let (ch, rh) = sh.as_chunks::<8>();
+                    let (dc, dr) = dst.as_chunks_mut::<8>();
+                    for ((al, ah), out_c) in cl.iter().zip(ch.iter()).zip(dc.iter_mut()) {
+                        let vl = _mm_cvtsi64_si128(u64::from_le_bytes(*al) as i64);
+                        let vh = _mm_cvtsi64_si128(u64::from_le_bytes(*ah) as i64);
+                        let lo = _mm256_cvtepu8_epi32(vl);
+                        let hi = _mm256_slli_epi32::<8>(_mm256_cvtepu8_epi32(vh));
+                        let dist = _mm256_add_epi32(_mm256_or_si256(lo, hi), min_dis_v);
+                        max_v = _mm256_max_epu32(max_v, dist);
+                        let v: u32x8<_> = dist.simd_into(simd);
+                        *out_c = v.into();
+                    }
+                    let mut max_d = hmax_ymm!(max_v);
+                    for ((&bl, &bh), slot) in rl.iter().zip(rh.iter()).zip(dr.iter_mut()) {
+                        let d = ((bl as u32) | ((bh as u32) << 8)) + MIN_DIS as u32;
+                        *slot = d;
+                        max_d = max_d.max(d);
+                    }
+                    max_d
+                }};
+            }
+
+            macro_rules! widen3_avx2 {
+                ($sl:expr, $sm:expr, $sh:expr, $dst:expr) => {{
+                    let sl: &[u8] = $sl;
+                    let sm: &[u8] = $sm;
+                    let sh: &[u8] = $sh;
+                    let dst: &mut [u32] = $dst;
+                    let mut max_v = _mm256_setzero_si256();
+                    let (cl, rl) = sl.as_chunks::<8>();
+                    let (cm, rm) = sm.as_chunks::<8>();
+                    let (ch, rh) = sh.as_chunks::<8>();
+                    let (dc, dr) = dst.as_chunks_mut::<8>();
+                    for (((al, am), ah), out_c) in
+                        cl.iter().zip(cm.iter()).zip(ch.iter()).zip(dc.iter_mut())
+                    {
+                        let vl = _mm_cvtsi64_si128(u64::from_le_bytes(*al) as i64);
+                        let vm = _mm_cvtsi64_si128(u64::from_le_bytes(*am) as i64);
+                        let vh = _mm_cvtsi64_si128(u64::from_le_bytes(*ah) as i64);
+                        let b0 = _mm256_cvtepu8_epi32(vl);
+                        let b1 = _mm256_slli_epi32::<8>(_mm256_cvtepu8_epi32(vm));
+                        let b2 = _mm256_slli_epi32::<16>(_mm256_cvtepu8_epi32(vh));
+                        let dist =
+                            _mm256_add_epi32(_mm256_or_si256(_mm256_or_si256(b0, b1), b2), min_dis_v);
+                        max_v = _mm256_max_epu32(max_v, dist);
+                        let v: u32x8<_> = dist.simd_into(simd);
+                        *out_c = v.into();
+                    }
+                    let mut max_d = hmax_ymm!(max_v);
+                    for (((&bl, &bm), &bh), slot) in
+                        rl.iter().zip(rm.iter()).zip(rh.iter()).zip(dr.iter_mut())
+                    {
+                        let d = ((bl as u32) | ((bm as u32) << 8) | ((bh as u32) << 16))
+                            + MIN_DIS as u32;
+                        *slot = d;
+                        max_d = max_d.max(d);
+                    }
+                    max_d
+                }};
+            }
+
+            // Pure single-width fast paths.
+            if wide_cnt == 0 {
+                return widen1_avx2!(o1, out);
+            }
+            if o1_cnt == 0 && o3_cnt == 0 {
+                return widen2_avx2!(o2l, o2h, out);
+            }
+            if o1_cnt == 0 && o2_cnt == 0 {
+                return widen3_avx2!(o3l, o3m, o3h, out);
+            }
+
+            // 1B + 2B fast path (no 3-byte offsets; single pass, zero tmp memory).
+            if o3_cnt == 0 {
+                let mut max_v: __m256i = _mm256_setzero_si256();
+                let mut i = 0usize;
+                let mut i1 = 0usize;
+                let mut i2 = 0usize;
+
+                // Zero-branch fast inner loop while >= 8 bytes remain in both planes.
+                while i + 8 <= off_cnt && i1 + 8 <= o1_cnt && i2 + 8 <= o2_cnt {
+                    let f = f1[i >> 3] as usize;
+                    let ones = EXPAND_AVX2.cnt[f] as usize;
+                    let m_wide = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
+                    let m_o1 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
+
+                    let v_o1 = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o1[i1..i1 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v_o2l = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o2l[i2..i2 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v_o2h = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o2h[i2..i2 + 8].try_into().unwrap()) as i64,
+                    );
+
+                    let lo_b = _mm_or_si128(
+                        _mm_shuffle_epi8(v_o1, m_o1),
+                        _mm_shuffle_epi8(v_o2l, m_wide),
+                    );
+                    let hi_b = _mm_shuffle_epi8(v_o2h, m_wide);
+                    let lo32 = _mm256_cvtepu8_epi32(lo_b);
+                    let hi32 = _mm256_slli_epi32::<8>(_mm256_cvtepu8_epi32(hi_b));
+                    let dist = _mm256_add_epi32(_mm256_or_si256(lo32, hi32), min_dis_v);
+                    max_v = _mm256_max_epu32(max_v, dist);
+                    let out_v: u32x8<_> = dist.simd_into(simd);
+                    out_v.store_slice(&mut out[i..i + 8]);
+
+                    i1 += 8 - ones;
+                    i2 += ones;
+                    i += 8;
+                }
+
+                // Safe-load SIMD transition when one plane has 1..=7 bytes left.
+                while i + 8 <= off_cnt && i1 < o1_cnt && i2 < o2_cnt {
+                    let f = f1[i >> 3] as usize;
+                    let ones = EXPAND_AVX2.cnt[f] as usize;
+                    let m_wide = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
+                    let m_o1 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
+                    let v_o1 = _mm_cvtsi64_si128(load8_safe(o1, i1) as i64);
+                    let v_o2l = _mm_cvtsi64_si128(load8_safe(o2l, i2) as i64);
+                    let v_o2h = _mm_cvtsi64_si128(load8_safe(o2h, i2) as i64);
+
+                    let lo_b = _mm_or_si128(
+                        _mm_shuffle_epi8(v_o1, m_o1),
+                        _mm_shuffle_epi8(v_o2l, m_wide),
+                    );
+                    let hi_b = _mm_shuffle_epi8(v_o2h, m_wide);
+                    let lo32 = _mm256_cvtepu8_epi32(lo_b);
+                    let hi32 = _mm256_slli_epi32::<8>(_mm256_cvtepu8_epi32(hi_b));
+                    let dist = _mm256_add_epi32(_mm256_or_si256(lo32, hi32), min_dis_v);
+                    max_v = _mm256_max_epu32(max_v, dist);
+                    let out_v: u32x8<_> = dist.simd_into(simd);
+                    out_v.store_slice(&mut out[i..i + 8]);
+
+                    i1 += 8 - ones;
+                    i2 += ones;
+                    i += 8;
+                }
+
+                let mut max_dist = hmax_ymm!(max_v);
+                if i < off_cnt {
+                    if i1 == o1_cnt {
+                        max_dist = max_dist.max(widen2_avx2!(&o2l[i2..], &o2h[i2..], &mut out[i..]));
+                    } else if i2 == o2_cnt {
+                        max_dist = max_dist.max(widen1_avx2!(&o1[i1..], &mut out[i..]));
+                    } else {
+                        while i < off_cnt {
+                            let b1 = (f1[i >> 3] >> (i & 7)) & 1;
+                            let v = if b1 == 0 {
+                                let val = o1[i1] as u32;
+                                i1 += 1;
+                                val
+                            } else {
+                                let val = (o2l[i2] as u32) | ((o2h[i2] as u32) << 8);
+                                i2 += 1;
+                                val
+                            };
+                            let d = v + MIN_DIS as u32;
+                            out[i] = d;
+                            max_dist = max_dist.max(d);
+                            i += 1;
+                        }
+                    }
+                }
+                return max_dist;
+            }
+
+            // General 3-byte path (`o3_cnt > 0`):
+            // Pass 1: weave 2B and 3B planes into 3 contiguous wide planes (skipped if o2_cnt == 0).
+            let (wl, wm, wh): (&[u8], &[u8], &[u8]) = if o2_cnt == 0 {
+                (o3l, o3m, o3h)
+            } else {
+                let (tmp_l, rest) = tmp.split_at_mut(wide_cnt);
+                let (tmp_m, rest) = rest.split_at_mut(wide_cnt);
+                let tmp_h = &mut rest[..wide_cnt];
+
+                let mut w = 0usize;
+                let mut i2 = 0usize;
+                let mut i3 = 0usize;
+
+                while w + 8 <= wide_cnt && i2 + 8 <= o2_cnt && i3 + 8 <= o3_cnt {
+                    let f = f2[w >> 3] as usize;
+                    let ones = EXPAND_AVX2.cnt[f] as usize;
+                    let m3 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
+                    let m2 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
+
+                    let v2l = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o2l[i2..i2 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v2h = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o2h[i2..i2 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v3l = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o3l[i3..i3 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v3m = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o3m[i3..i3 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v3h = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o3h[i3..i3 + 8].try_into().unwrap()) as i64,
+                    );
+
+                    let bl = _mm_or_si128(_mm_shuffle_epi8(v2l, m2), _mm_shuffle_epi8(v3l, m3));
+                    let bm = _mm_or_si128(_mm_shuffle_epi8(v2h, m2), _mm_shuffle_epi8(v3m, m3));
+                    let bh = _mm_shuffle_epi8(v3h, m3);
+
+                    tmp_l[w..w + 8].copy_from_slice(&(_mm_cvtsi128_si64(bl) as u64).to_le_bytes());
+                    tmp_m[w..w + 8].copy_from_slice(&(_mm_cvtsi128_si64(bm) as u64).to_le_bytes());
+                    tmp_h[w..w + 8].copy_from_slice(&(_mm_cvtsi128_si64(bh) as u64).to_le_bytes());
+
+                    i2 += 8 - ones;
+                    i3 += ones;
+                    w += 8;
+                }
+
+                while w + 8 <= wide_cnt && i2 < o2_cnt && i3 < o3_cnt {
+                    let f = f2[w >> 3] as usize;
+                    let ones = EXPAND_AVX2.cnt[f] as usize;
+                    let m3 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
+                    let m2 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
+
+                    let v2l = _mm_cvtsi64_si128(load8_safe(o2l, i2) as i64);
+                    let v2h = _mm_cvtsi64_si128(load8_safe(o2h, i2) as i64);
+                    let v3l = _mm_cvtsi64_si128(load8_safe(o3l, i3) as i64);
+                    let v3m = _mm_cvtsi64_si128(load8_safe(o3m, i3) as i64);
+                    let v3h = _mm_cvtsi64_si128(load8_safe(o3h, i3) as i64);
+
+                    let bl = _mm_or_si128(_mm_shuffle_epi8(v2l, m2), _mm_shuffle_epi8(v3l, m3));
+                    let bm = _mm_or_si128(_mm_shuffle_epi8(v2h, m2), _mm_shuffle_epi8(v3m, m3));
+                    let bh = _mm_shuffle_epi8(v3h, m3);
+
+                    tmp_l[w..w + 8].copy_from_slice(&(_mm_cvtsi128_si64(bl) as u64).to_le_bytes());
+                    tmp_m[w..w + 8].copy_from_slice(&(_mm_cvtsi128_si64(bm) as u64).to_le_bytes());
+                    tmp_h[w..w + 8].copy_from_slice(&(_mm_cvtsi128_si64(bh) as u64).to_le_bytes());
+
+                    i2 += 8 - ones;
+                    i3 += ones;
+                    w += 8;
+                }
+
+                if w < wide_cnt {
+                    if i3 == o3_cnt {
+                        let rem = wide_cnt - w;
+                        tmp_l[w..wide_cnt].copy_from_slice(&o2l[i2..i2 + rem]);
+                        tmp_m[w..wide_cnt].copy_from_slice(&o2h[i2..i2 + rem]);
+                        tmp_h[w..wide_cnt].fill(0);
+                    } else if i2 == o2_cnt {
+                        let rem = wide_cnt - w;
+                        tmp_l[w..wide_cnt].copy_from_slice(&o3l[i3..i3 + rem]);
+                        tmp_m[w..wide_cnt].copy_from_slice(&o3m[i3..i3 + rem]);
+                        tmp_h[w..wide_cnt].copy_from_slice(&o3h[i3..i3 + rem]);
+                    } else {
+                        while w < wide_cnt {
+                            let b2 = (f2[w >> 3] >> (w & 7)) & 1;
+                            if b2 == 0 {
+                                tmp_l[w] = o2l[i2];
+                                tmp_m[w] = o2h[i2];
+                                tmp_h[w] = 0;
+                                i2 += 1;
+                            } else {
+                                tmp_l[w] = o3l[i3];
+                                tmp_m[w] = o3m[i3];
+                                tmp_h[w] = o3h[i3];
+                                i3 += 1;
+                            }
+                            w += 1;
+                        }
+                    }
+                }
+                (tmp_l, tmp_m, tmp_h)
+            };
+
+            if o1_cnt == 0 {
+                return widen3_avx2!(wl, wm, wh, out);
+            }
+
+            // Pass 2: weave 1B plane with wide 3-byte planes directly into `out`.
+            let mut max_v: __m256i = _mm256_setzero_si256();
+            let mut i = 0usize;
+            let mut i1 = 0usize;
+            let mut iw = 0usize;
+
+            while i + 8 <= off_cnt && i1 + 8 <= o1_cnt && iw + 8 <= wide_cnt {
+                let f = f1[i >> 3] as usize;
+                let ones = EXPAND_AVX2.cnt[f] as usize;
+                let m_w = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
+                let m_o1 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
+
+                let v_o1 = _mm_cvtsi64_si128(
+                    u64::from_le_bytes(o1[i1..i1 + 8].try_into().unwrap()) as i64,
+                );
+                let v_wl = _mm_cvtsi64_si128(
+                    u64::from_le_bytes(wl[iw..iw + 8].try_into().unwrap()) as i64,
+                );
+                let v_wm = _mm_cvtsi64_si128(
+                    u64::from_le_bytes(wm[iw..iw + 8].try_into().unwrap()) as i64,
+                );
+                let v_wh = _mm_cvtsi64_si128(
+                    u64::from_le_bytes(wh[iw..iw + 8].try_into().unwrap()) as i64,
+                );
+
+                let b0 = _mm_or_si128(_mm_shuffle_epi8(v_o1, m_o1), _mm_shuffle_epi8(v_wl, m_w));
+                let b1 = _mm_shuffle_epi8(v_wm, m_w);
+                let b2 = _mm_shuffle_epi8(v_wh, m_w);
+
+                let d0 = _mm256_cvtepu8_epi32(b0);
+                let d1 = _mm256_slli_epi32::<8>(_mm256_cvtepu8_epi32(b1));
+                let d2 = _mm256_slli_epi32::<16>(_mm256_cvtepu8_epi32(b2));
+                let dist = _mm256_add_epi32(_mm256_or_si256(_mm256_or_si256(d0, d1), d2), min_dis_v);
+                max_v = _mm256_max_epu32(max_v, dist);
+                let out_v: u32x8<_> = dist.simd_into(simd);
+                out_v.store_slice(&mut out[i..i + 8]);
+
+                i1 += 8 - ones;
+                iw += ones;
+                i += 8;
+            }
+
+            while i + 8 <= off_cnt && i1 < o1_cnt && iw < wide_cnt {
+                let f = f1[i >> 3] as usize;
+                let ones = EXPAND_AVX2.cnt[f] as usize;
+                let m_w = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
+                let m_o1 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
+
+                let v_o1 = _mm_cvtsi64_si128(load8_safe(o1, i1) as i64);
+                let v_wl = _mm_cvtsi64_si128(load8_safe(wl, iw) as i64);
+                let v_wm = _mm_cvtsi64_si128(load8_safe(wm, iw) as i64);
+                let v_wh = _mm_cvtsi64_si128(load8_safe(wh, iw) as i64);
+
+                let b0 = _mm_or_si128(_mm_shuffle_epi8(v_o1, m_o1), _mm_shuffle_epi8(v_wl, m_w));
+                let b1 = _mm_shuffle_epi8(v_wm, m_w);
+                let b2 = _mm_shuffle_epi8(v_wh, m_w);
+
+                let d0 = _mm256_cvtepu8_epi32(b0);
+                let d1 = _mm256_slli_epi32::<8>(_mm256_cvtepu8_epi32(b1));
+                let d2 = _mm256_slli_epi32::<16>(_mm256_cvtepu8_epi32(b2));
+                let dist = _mm256_add_epi32(_mm256_or_si256(_mm256_or_si256(d0, d1), d2), min_dis_v);
+                max_v = _mm256_max_epu32(max_v, dist);
+                let out_v: u32x8<_> = dist.simd_into(simd);
+                out_v.store_slice(&mut out[i..i + 8]);
+
+                i1 += 8 - ones;
+                iw += ones;
+                i += 8;
+            }
+
+            let mut max_dist = hmax_ymm!(max_v);
+            if i < off_cnt {
+                if i1 == o1_cnt {
+                    max_dist =
+                        max_dist.max(widen3_avx2!(&wl[iw..], &wm[iw..], &wh[iw..], &mut out[i..]));
+                } else if iw == wide_cnt {
+                    max_dist = max_dist.max(widen1_avx2!(&o1[i1..], &mut out[i..]));
+                } else {
+                    while i < off_cnt {
+                        let b1 = (f1[i >> 3] >> (i & 7)) & 1;
+                        let v = if b1 == 0 {
+                            let val = o1[i1] as u32;
+                            i1 += 1;
+                            val
+                        } else {
+                            let val = (wl[iw] as u32)
+                                | ((wm[iw] as u32) << 8)
+                                | ((wh[iw] as u32) << 16);
+                            iw += 1;
+                            val
+                        };
+                        let d = v + MIN_DIS as u32;
+                        out[i] = d;
+                        max_dist = max_dist.max(d);
+                        i += 1;
+                    }
+                }
+            }
+            max_dist
+        }
+    );
+}
+
+#[cfg(feature = "alloc")]
+pub use offset_merge::merge_offsets_with_scratch;
+
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use fearless_simd::{Level, dispatch};
@@ -702,6 +1701,90 @@ mod tests {
                     "generic mismatch stride={stride} len={cell_len}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn offset_merge_generic_and_dispatched_match_scalar() {
+        use alloc::{vec, vec::Vec};
+        use crate::entropy::offset::{merge_offsets_scalar, merge_tmp_len};
+
+        let level = Level::new();
+        let cases: &[Vec<u8>] = &[
+            vec![],
+            vec![1; 19],
+            vec![2; 19],
+            vec![3; 19],
+            (0..256u16)
+                .flat_map(|f| (0..8).map(move |k| if ((f >> k) & 1) == 0 { 1u8 } else { 2u8 }))
+                .collect(),
+            (0..256u16)
+                .flat_map(|f| {
+                    (0..8).map(move |k| {
+                        if ((f >> k) & 1) == 0 {
+                            1u8
+                        } else if (f + k) & 1 == 0 {
+                            2u8
+                        } else {
+                            3u8
+                        }
+                    })
+                })
+                .take(2045)
+                .collect(),
+        ];
+
+        for widths in cases {
+            let mut o1 = vec![];
+            let mut o2l = vec![];
+            let mut o2h = vec![];
+            let mut o3l = vec![];
+            let mut o3m = vec![];
+            let mut o3h = vec![];
+            let mut f1 = vec![0u8; widths.len().div_ceil(8)];
+            let wide_cnt = widths.iter().filter(|&&w| w > 1).count();
+            let mut f2 = vec![0u8; wide_cnt.div_ceil(8)];
+            let mut w_idx = 0usize;
+            for (j, &w) in widths.iter().enumerate() {
+                match w {
+                    1 => o1.push((j * 31 + 7) as u8),
+                    2 => {
+                        f1[j >> 3] |= 1 << (j & 7);
+                        o2l.push((j * 17 + 3) as u8);
+                        o2h.push((j * 13 + 11) as u8);
+                        w_idx += 1;
+                    }
+                    3 => {
+                        f1[j >> 3] |= 1 << (j & 7);
+                        f2[w_idx >> 3] |= 1 << (w_idx & 7);
+                        o3l.push((j * 23 + 5) as u8);
+                        o3m.push((j * 19 + 1) as u8);
+                        o3h.push((j * 7 + 2) as u8);
+                        w_idx += 1;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let off_cnt = widths.len();
+            let mut exp = vec![0u32; off_cnt];
+            let exp_max =
+                merge_offsets_scalar(&o1, &o2l, &o2h, &o3l, &o3m, &o3h, &f1, &f2, &mut exp);
+
+            let mut tmp = vec![0u8; merge_tmp_len(wide_cnt)];
+            let mut disp = vec![0u32; off_cnt];
+            let disp_max = merge_offsets_with_scratch(
+                &o1, &o2l, &o2h, &o3l, &o3m, &o3h, &f1, &f2, &mut tmp, &mut disp,
+            );
+            assert_eq!(disp_max, exp_max);
+            assert_eq!(disp, exp);
+
+            let mut tmp_g = vec![0u8; merge_tmp_len(wide_cnt)];
+            let mut gen_out = vec![0u32; off_cnt];
+            let gen_max = dispatch!(level, simd => offset_merge::merge_offsets_generic(
+                simd, &o1, &o2l, &o2h, &o3l, &o3m, &o3h, &f1, &f2, &mut tmp_g, &mut gen_out
+            ));
+            assert_eq!(gen_max, exp_max);
+            assert_eq!(gen_out, exp);
         }
     }
 }
