@@ -167,7 +167,7 @@ impl Encoder {
     }
 
     const fn is_level_supported(level: Level) -> bool {
-        matches!(level, Level::L1 | Level::L2 | Level::L3)
+        matches!(level, Level::L1 | Level::L2 | Level::L3 | Level::L4)
     }
 
     /// Encode `src` into a raw `misa77` stream in `dst`, returning exact bytes written.
@@ -177,6 +177,7 @@ impl Encoder {
             Level::L1 => light::encode_l1(src, dst, &mut self.light_scratch),
             Level::L2 => light::encode_l2(src, dst, &mut self.light_scratch),
             Level::L3 => light::encode_l3(src, dst, &mut self.light_scratch),
+            Level::L4 => light::encode_l4(src, dst, &mut self.light_scratch),
             other => Err(Error::UnsupportedLevel(other)),
         }
     }
@@ -273,13 +274,13 @@ mod tests {
         assert_eq!(decoded, plain);
 
         let mut enc = Encoder::new(cfg);
-        for implemented in [Level::L1, Level::L2, Level::L3] {
+        for implemented in [Level::L1, Level::L2, Level::L3, Level::L4] {
             enc.set_level(implemented);
             let cont = encode_container_vec(&plain, EncodeConfig { level: implemented }).unwrap();
             let decoded = decode_container_vec(&cont, DecodeConfig::default()).unwrap();
             assert_eq!(decoded, plain);
         }
-        for unimpl in [Level::L4, Level::L5, Level::L6, Level::L11, Level::L12, Level::L13] {
+        for unimpl in [Level::L5, Level::L6, Level::L11, Level::L12, Level::L13] {
             enc.set_level(unimpl);
             assert_eq!(
                 enc.encode_into(&plain, &mut [0u8; 512]),

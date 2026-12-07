@@ -285,7 +285,7 @@ fn bench_codec(c: &mut Criterion) {
     }
 
     // Rust encode benchmarks for all implemented Light levels (standalone, no oracle required).
-    for level in [Level::L1, Level::L2, Level::L3] {
+    for level in [Level::L1, Level::L2, Level::L3, Level::L4] {
         if levels_filter.contains(&level.as_u8()) {
             for spec in fixtures::STANDARD_FIXTURES {
                 let plain = fixtures::generate_named(spec.name).unwrap();

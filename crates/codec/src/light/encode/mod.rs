@@ -3,13 +3,16 @@
 use alloc::vec::Vec;
 
 pub mod blitz;
+pub mod keen;
 pub mod loose;
 pub mod swift;
 
 pub use blitz::{encode_l1, encode_l1_scalar};
+pub use keen::{encode_l4, encode_l4_scalar};
 pub use loose::{encode_l3, encode_l3_scalar, row_mask_scalar};
 pub use swift::{encode_l2, encode_l2_scalar};
 
+use keen::HASHTAB_WID as L4_WID;
 use loose::Row;
 
 /// Reusable heap workspace for all Light encoders (levels 1–5), eliminating per-call
@@ -22,6 +25,8 @@ pub struct EncodeScratch {
     pub(crate) hashtab4: Vec<u16>,
     /// Cache-line 16-slot bucket rows for L3 (`light_loose`).
     pub(crate) hashtab: Vec<Row>,
+    /// 20-slot ring-buffer buckets for L4 (`light_keen`).
+    pub(crate) l4_buckets: Vec<[u16; L4_WID]>,
     /// Per-bucket ring-buffer write cursors (shared by L3 and L4).
     pub(crate) hashtab_idx: Vec<u8>,
 }
@@ -34,6 +39,7 @@ impl EncodeScratch {
             hashtab6: Vec::new(),
             hashtab4: Vec::new(),
             hashtab: Vec::new(),
+            l4_buckets: Vec::new(),
             hashtab_idx: Vec::new(),
         }
     }
@@ -78,6 +84,21 @@ impl EncodeScratch {
             self.hashtab_idx.resize(num_rows, 0);
         }
         (&mut self.hashtab[..num_rows], &mut self.hashtab_idx[..num_rows])
+    }
+
+    /// Zero and return `(buckets, idx)` for L4 (`light_keen`).
+    pub(crate) fn prepare_l4(&mut self, len: usize) -> (&mut [[u16; L4_WID]], &mut [u8]) {
+        let old_b = self.l4_buckets.len();
+        self.l4_buckets[..old_b.min(len)].fill([0u16; L4_WID]);
+        if old_b < len {
+            self.l4_buckets.resize(len, [0u16; L4_WID]);
+        }
+        let old_idx = self.hashtab_idx.len();
+        self.hashtab_idx[..old_idx.min(len)].fill(0);
+        if old_idx < len {
+            self.hashtab_idx.resize(len, 0);
+        }
+        (&mut self.l4_buckets[..len], &mut self.hashtab_idx[..len])
     }
 }
 
@@ -129,12 +150,27 @@ pub(crate) fn lcp32_scalar(a: &[u8; 32], b: &[u8; 32]) -> usize {
 
 /// Kernel policy for 32-byte longest common prefix (dispatched once per stream).
 pub(crate) trait LcpKernel {
+    type Query: Copy;
+    fn load_query(&self, query: &[u8; 32]) -> Self::Query;
+    fn lcp32_loaded(&self, query: Self::Query, cand: &[u8; 32]) -> usize;
     fn lcp32(&self, a: &[u8; 32], b: &[u8; 32]) -> usize;
 }
 
 pub(crate) struct ScalarLcp;
 
 impl LcpKernel for ScalarLcp {
+    type Query = [u8; 32];
+
+    #[inline(always)]
+    fn load_query(&self, query: &[u8; 32]) -> Self::Query {
+        *query
+    }
+
+    #[inline(always)]
+    fn lcp32_loaded(&self, query: Self::Query, cand: &[u8; 32]) -> usize {
+        lcp32_scalar(&query, cand)
+    }
+
     #[inline(always)]
     fn lcp32(&self, a: &[u8; 32], b: &[u8; 32]) -> usize {
         lcp32_scalar(a, b)
@@ -146,6 +182,19 @@ pub(crate) struct SimdLcp<S: fearless_simd::Simd>(pub(crate) S);
 
 #[cfg(feature = "simd")]
 impl<S: fearless_simd::Simd> LcpKernel for SimdLcp<S> {
+    type Query = fearless_simd::u8x32<S>;
+
+    #[inline(always)]
+    fn load_query(&self, query: &[u8; 32]) -> Self::Query {
+        use fearless_simd::SimdBase;
+        fearless_simd::u8x32::from_slice(self.0, query)
+    }
+
+    #[inline(always)]
+    fn lcp32_loaded(&self, query: Self::Query, cand: &[u8; 32]) -> usize {
+        crate::simd::lcp32_loaded(self.0, query, cand)
+    }
+
     #[inline(always)]
     fn lcp32(&self, a: &[u8; 32], b: &[u8; 32]) -> usize {
         crate::simd::lcp32(self.0, a, b)
