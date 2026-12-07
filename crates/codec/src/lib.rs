@@ -30,6 +30,8 @@ macro_rules! zone {
 pub mod codebook;
 mod codec;
 mod copy;
+#[cfg(feature = "alloc")]
+pub mod entropy;
 mod error;
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]

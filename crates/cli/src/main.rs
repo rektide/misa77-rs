@@ -13,7 +13,7 @@ use std::{
 use clap::{Parser, Subcommand};
 use misa77::{
     DecodeConfig, Decoder, EncodeConfig, Format, Header, Level, decode_into, encode_container_vec,
-    encode_vec, heavy, light, unwrap_container_checked,
+    encode_vec, entropy, heavy, light, unwrap_container_checked,
 };
 use serde::Serialize;
 use tempfile::NamedTempFile;
@@ -379,7 +379,98 @@ fn cmd_inspect(input: &Path, raw: bool) -> io::Result<()> {
                 stats.min_distance, stats.max_distance
             );
         }
-        Format::Entropy => {}
+        Format::Entropy => {
+            let stats = entropy::inspect_stream(stream)?;
+            let kib = (stats.uncompressed_len as f64) / 1024.0;
+            let cmd_per_kib = if kib > 0.0 {
+                (stats.total_cmds as f64) / kib
+            } else {
+                0.0
+            };
+            println!(
+                "blocks:          {} (coded={}, stored={})",
+                stats.blocks.len(),
+                stats.coded_blocks,
+                stats.stored_blocks
+            );
+            println!(
+                "commands:        {} ({cmd_per_kib:.2} / KiB)",
+                stats.total_cmds
+            );
+            println!("literals:        {} B", stats.total_lits);
+            println!(
+                "offsets:         o1={} o2={} o3={}",
+                stats.total_o1, stats.total_o2, stats.total_o3
+            );
+            for b in &stats.blocks {
+                let mode_name = match b.mode {
+                    entropy::MODE_VANILLA => "vanilla",
+                    entropy::MODE_SUB => "sub",
+                    entropy::MODE_DELTA => "delta",
+                    entropy::MODE_SUB_DELTA => "sub+delta",
+                    entropy::MODE_STORED => "stored",
+                    _ => "unknown",
+                };
+                if b.mode == entropy::MODE_STORED {
+                    println!(
+                        "  block #{:<3} len={} B mode={}({})",
+                        b.index, b.output_len, b.mode, mode_name
+                    );
+                } else if b.delta_strides.is_empty() {
+                    println!(
+                        "  block #{:<3} len={} B mode={}({}) huff=0x{:03x} cmd={} lit={} off=({},{},{})",
+                        b.index,
+                        b.output_len,
+                        b.mode,
+                        mode_name,
+                        b.coded_mask,
+                        b.cmd_cnt,
+                        b.lit_cnt,
+                        b.o1_cnt,
+                        b.o2_cnt,
+                        b.o3_cnt
+                    );
+                } else {
+                    let nz: Vec<u8> = b
+                        .delta_strides
+                        .iter()
+                        .copied()
+                        .filter(|&s| s > 0)
+                        .collect();
+                    let strides_desc = if nz.is_empty() {
+                        format!("0/{} nonzero", b.delta_strides.len())
+                    } else if nz.iter().all(|&s| s == nz[0]) {
+                        format!(
+                            "{}/{} nonzero (all stride {})",
+                            nz.len(),
+                            b.delta_strides.len(),
+                            nz[0]
+                        )
+                    } else {
+                        format!(
+                            "{}/{} nonzero {:?}",
+                            nz.len(),
+                            b.delta_strides.len(),
+                            b.delta_strides
+                        )
+                    };
+                    println!(
+                        "  block #{:<3} len={} B mode={}({}) huff=0x{:03x} cmd={} lit={} off=({},{},{}) delta=[{}]",
+                        b.index,
+                        b.output_len,
+                        b.mode,
+                        mode_name,
+                        b.coded_mask,
+                        b.cmd_cnt,
+                        b.lit_cnt,
+                        b.o1_cnt,
+                        b.o2_cnt,
+                        b.o3_cnt,
+                        strides_desc
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -4,8 +4,11 @@
 use alloc::vec::Vec;
 
 #[cfg(feature = "alloc")]
-use crate::wire::{
-    CONTAINER_HEADER_SIZE, ContainerHeader, DecodeConfig, EncodeConfig, Level, compress_bound,
+use crate::{
+    entropy,
+    wire::{
+        CONTAINER_HEADER_SIZE, ContainerHeader, DecodeConfig, EncodeConfig, Level, compress_bound,
+    },
 };
 use crate::{
     error::Error,
@@ -16,12 +19,16 @@ use crate::{
 /// Decode a raw `misa77` stream into `dst`, returning the exact byte count written.
 ///
 /// For Light and Heavy streams this performs zero heap allocation.
+/// Entropy decoding requires the `alloc` feature (enabled by default).
 pub fn decode_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
     crate::zone!("misa77.decompress");
     let hdr = Header::parse(src)?;
     match hdr.format {
         Format::Light => light::decode_into(src, dst),
         Format::Heavy(_) => heavy::decode_into(src, dst),
+        #[cfg(feature = "alloc")]
+        Format::Entropy => entropy::decode_into(src, dst),
+        #[cfg(not(feature = "alloc"))]
         other => Err(Error::UnsupportedFormat(other)),
     }
 }
@@ -52,12 +59,12 @@ pub fn decode_container_vec(src: &[u8], cfg: DecodeConfig) -> Result<Vec<u8>, Er
 
 /// Reusable sans-IO decoder workspace.
 ///
-/// Holds reusable scratch across calls (used by Entropy decoding in Slice 4+)
-/// so steady-state decode loops avoid per-call scratch allocation.
+/// Holds reusable Entropy scratch across calls so steady-state decode loops avoid
+/// per-call scratch allocation and buffer zeroing.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Default)]
 pub struct Decoder {
-    _private: (),
+    entropy_scratch: entropy::EntropyScratch,
 }
 
 #[cfg(feature = "alloc")]
@@ -65,17 +72,28 @@ impl Decoder {
     /// Create a fresh reusable decoder.
     #[must_use]
     pub const fn new() -> Self {
-        Self { _private: () }
+        Self {
+            entropy_scratch: entropy::EntropyScratch::new(),
+        }
     }
 
     /// Decode a raw `misa77` stream into `dst`, returning exact bytes written.
     pub fn decode_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        decode_into(src, dst)
+        crate::zone!("misa77.decompress");
+        let hdr = Header::parse(src)?;
+        match hdr.format {
+            Format::Light => light::decode_into(src, dst),
+            Format::Heavy(_) => heavy::decode_into(src, dst),
+            Format::Entropy => {
+                entropy::decode_into_with_scratch(src, dst, &mut self.entropy_scratch)
+            }
+        }
     }
 
     /// Validate an `MSA7` container and decode its inner stream into `dst`.
     pub fn decode_container_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        decode_container_into(src, dst)
+        let (_ch, _hdr, stream) = unwrap_container_checked(src)?;
+        self.decode_into(stream, dst)
     }
 
     /// Decode a raw `misa77` stream into `dst`, reusing its capacity when sufficient.

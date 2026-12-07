@@ -1,4 +1,4 @@
-//! Heavy format 256-entry command codebooks (`A` and `S`) and compile-time
+//! Heavy and Entropy format 256-entry command codebooks and compile-time
 //! derived decode tables matching upstream `misa77` 0.9.0 (`src/codebook.h`
 //! and `src/format.h`).
 
@@ -427,6 +427,254 @@ const _: () = {
     assert!(TABLES_A.max_dis == HeavyKind::F.max_dis());
 };
 
+// ---------------------------------------------------------------------------
+// Entropy format codebook (flags = 0x02, levels 11-13)
+// ---------------------------------------------------------------------------
+
+/// Number of entries in the Entropy command codebook (one byte per command).
+pub const ENTROPY_CODEBOOK_SIZE: usize = 256;
+
+/// Maximum literal length encoded by a single Entropy command.
+pub const ENTROPY_MAX_LIT: usize = 15;
+
+/// Maximum match length encoded by a single Entropy command.
+pub const ENTROPY_MAX_MATCH_LEN: usize = 32;
+
+/// Minimum match length for any Entropy `N` (new-distance) command.
+pub const ENTROPY_MIN_NEW_TOK_MATCH_LEN: usize = 3;
+
+/// Entropy command token kind.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[repr(u8)]
+pub enum EntropyKind {
+    /// Match at the current repeat distance (or literals-only when `len == 0`).
+    R = 0,
+    /// Install a new distance from the merged offset stream, then copy `len >= 3` bytes.
+    N = 1,
+}
+
+/// One entry in the Entropy command codebook.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct EntropyEntry {
+    pub kind: EntropyKind,
+    pub lit: u8,
+    pub len: u8,
+}
+
+impl EntropyEntry {
+    #[must_use]
+    pub const fn new(kind: EntropyKind, lit: u8, len: u8) -> Self {
+        Self { kind, lit, len }
+    }
+}
+
+const fn ee(kind: EntropyKind, lit: u8, len: u8) -> EntropyEntry {
+    EntropyEntry::new(kind, lit, len)
+}
+
+use EntropyKind::{N as EN, R as ER};
+
+/// Canonical 256-entry Entropy command codebook matching upstream `entropy::codebook`.
+#[rustfmt::skip]
+pub const ENTROPY_CODEBOOK: [EntropyEntry; ENTROPY_CODEBOOK_SIZE] = [
+    ee(ER, 1, 0), ee(ER, 2, 0), ee(ER, 3, 0), ee(ER, 4, 0), // 0..3
+    ee(ER, 5, 0), ee(ER, 6, 0), ee(ER, 7, 0), ee(ER, 8, 0), // 4..7
+    ee(ER, 9, 0), ee(ER, 10, 0), ee(ER, 11, 0), ee(ER, 12, 0), // 8..11
+    ee(ER, 13, 0), ee(ER, 14, 0), ee(ER, 15, 0), ee(ER, 0, 1), // 12..15
+    ee(ER, 1, 1), ee(ER, 2, 1), ee(ER, 3, 1), ee(ER, 4, 1), // 16..19
+    ee(ER, 5, 1), ee(ER, 6, 1), ee(ER, 7, 1), ee(ER, 8, 1), // 20..23
+    ee(ER, 9, 1), ee(ER, 11, 1), ee(ER, 12, 1), ee(ER, 13, 1), // 24..27
+    ee(ER, 15, 1), ee(ER, 0, 2), ee(ER, 1, 2), ee(ER, 2, 2), // 28..31
+    ee(ER, 3, 2), ee(ER, 4, 2), ee(ER, 6, 2), ee(ER, 10, 2), // 32..35
+    ee(ER, 0, 3), ee(ER, 1, 3), ee(ER, 2, 3), ee(ER, 3, 3), // 36..39
+    ee(ER, 5, 3), ee(ER, 9, 3), ee(ER, 0, 4), ee(ER, 1, 4), // 40..43
+    ee(ER, 2, 4), ee(ER, 3, 4), ee(ER, 4, 4), ee(ER, 8, 4), // 44..47
+    ee(ER, 12, 4), ee(ER, 0, 5), ee(ER, 1, 5), ee(ER, 2, 5), // 48..51
+    ee(ER, 3, 5), ee(ER, 7, 5), ee(ER, 11, 5), ee(ER, 0, 6), // 52..55
+    ee(ER, 1, 6), ee(ER, 2, 6), ee(ER, 3, 6), ee(ER, 4, 6), // 56..59
+    ee(ER, 0, 7), ee(ER, 1, 7), ee(ER, 2, 7), ee(ER, 5, 7), // 60..63
+    ee(ER, 0, 8), ee(ER, 1, 8), ee(ER, 4, 8), ee(ER, 8, 8), // 64..67
+    ee(ER, 0, 9), ee(ER, 1, 9), ee(ER, 3, 9), ee(ER, 0, 10), // 68..71
+    ee(ER, 1, 10), ee(ER, 2, 10), ee(ER, 0, 11), ee(ER, 1, 11), // 72..75
+    ee(ER, 15, 11), ee(ER, 0, 12), ee(ER, 1, 12), ee(ER, 4, 12), // 76..79
+    ee(ER, 15, 12), ee(ER, 0, 13), ee(ER, 1, 13), ee(ER, 2, 13), // 80..83
+    ee(ER, 3, 13), ee(ER, 0, 14), ee(ER, 1, 14), ee(ER, 2, 14), // 84..87
+    ee(ER, 0, 15), ee(ER, 1, 15), ee(ER, 0, 16), ee(ER, 0, 17), // 88..91
+    ee(ER, 1, 17), ee(ER, 0, 18), ee(ER, 1, 18), ee(ER, 2, 18), // 92..95
+    ee(ER, 0, 19), ee(ER, 1, 19), ee(ER, 2, 19), ee(ER, 0, 20), // 96..99
+    ee(ER, 1, 20), ee(ER, 2, 20), ee(ER, 0, 21), ee(ER, 1, 21), // 100..103
+    ee(ER, 2, 21), ee(ER, 3, 21), ee(ER, 0, 22), ee(ER, 2, 22), // 104..107
+    ee(ER, 3, 22), ee(ER, 4, 22), ee(ER, 0, 23), ee(ER, 1, 23), // 108..111
+    ee(ER, 3, 23), ee(ER, 0, 24), ee(ER, 2, 24), ee(ER, 4, 24), // 112..115
+    ee(ER, 0, 25), ee(ER, 3, 25), ee(ER, 0, 26), ee(ER, 2, 26), // 116..119
+    ee(ER, 0, 27), ee(ER, 1, 27), ee(ER, 0, 28), ee(ER, 0, 29), // 120..123
+    ee(ER, 0, 30), ee(ER, 1, 30), ee(ER, 2, 30), ee(ER, 0, 31), // 124..127
+    ee(ER, 1, 31), ee(ER, 0, 32), ee(ER, 4, 32), ee(EN, 0, 3), // 128..131
+    ee(EN, 1, 3), ee(EN, 2, 3), ee(EN, 3, 3), ee(EN, 4, 3), // 132..135
+    ee(EN, 5, 3), ee(EN, 6, 3), ee(EN, 7, 3), ee(EN, 8, 3), // 136..139
+    ee(EN, 9, 3), ee(EN, 10, 3), ee(EN, 11, 3), ee(EN, 12, 3), // 140..143
+    ee(EN, 13, 3), ee(EN, 14, 3), ee(EN, 15, 3), ee(EN, 0, 4), // 144..147
+    ee(EN, 1, 4), ee(EN, 2, 4), ee(EN, 3, 4), ee(EN, 4, 4), // 148..151
+    ee(EN, 5, 4), ee(EN, 6, 4), ee(EN, 7, 4), ee(EN, 8, 4), // 152..155
+    ee(EN, 9, 4), ee(EN, 10, 4), ee(EN, 11, 4), ee(EN, 12, 4), // 156..159
+    ee(EN, 13, 4), ee(EN, 0, 5), ee(EN, 1, 5), ee(EN, 2, 5), // 160..163
+    ee(EN, 3, 5), ee(EN, 4, 5), ee(EN, 5, 5), ee(EN, 7, 5), // 164..167
+    ee(EN, 11, 5), ee(EN, 12, 5), ee(EN, 0, 6), ee(EN, 1, 6), // 168..171
+    ee(EN, 2, 6), ee(EN, 3, 6), ee(EN, 4, 6), ee(EN, 6, 6), // 172..175
+    ee(EN, 10, 6), ee(EN, 0, 7), ee(EN, 1, 7), ee(EN, 2, 7), // 176..179
+    ee(EN, 3, 7), ee(EN, 4, 7), ee(EN, 5, 7), ee(EN, 0, 8), // 180..183
+    ee(EN, 1, 8), ee(EN, 2, 8), ee(EN, 3, 8), ee(EN, 4, 8), // 184..187
+    ee(EN, 8, 8), ee(EN, 0, 9), ee(EN, 1, 9), ee(EN, 2, 9), // 188..191
+    ee(EN, 3, 9), ee(EN, 0, 10), ee(EN, 1, 10), ee(EN, 2, 10), // 192..195
+    ee(EN, 3, 10), ee(EN, 4, 10), ee(EN, 0, 11), ee(EN, 1, 11), // 196..199
+    ee(EN, 2, 11), ee(EN, 3, 11), ee(EN, 0, 12), ee(EN, 1, 12), // 200..203
+    ee(EN, 2, 12), ee(EN, 3, 12), ee(EN, 4, 12), ee(EN, 0, 13), // 204..207
+    ee(EN, 1, 13), ee(EN, 2, 13), ee(EN, 3, 13), ee(EN, 0, 14), // 208..211
+    ee(EN, 1, 14), ee(EN, 2, 14), ee(EN, 0, 15), ee(EN, 1, 15), // 212..215
+    ee(EN, 2, 15), ee(EN, 0, 16), ee(EN, 1, 16), ee(EN, 4, 16), // 216..219
+    ee(EN, 8, 16), ee(EN, 0, 17), ee(EN, 1, 17), ee(EN, 3, 17), // 220..223
+    ee(EN, 0, 18), ee(EN, 0, 19), ee(EN, 1, 19), ee(EN, 0, 20), // 224..227
+    ee(EN, 10, 20), ee(EN, 11, 20), ee(EN, 12, 20), ee(EN, 0, 21), // 228..231
+    ee(EN, 1, 21), ee(EN, 3, 21), ee(EN, 0, 22), ee(EN, 4, 22), // 232..235
+    ee(EN, 0, 23), ee(EN, 1, 23), ee(EN, 0, 24), ee(EN, 2, 24), // 236..239
+    ee(EN, 4, 24), ee(EN, 0, 25), ee(EN, 1, 25), ee(EN, 3, 25), // 240..243
+    ee(EN, 0, 26), ee(EN, 2, 26), ee(EN, 0, 27), ee(EN, 1, 27), // 244..247
+    ee(EN, 0, 28), ee(EN, 0, 29), ee(EN, 0, 30), ee(EN, 2, 30), // 248..251
+    ee(EN, 1, 31), ee(EN, 0, 32), ee(EN, 1, 32), ee(EN, 4, 32), // 252..255
+];
+
+/// First command byte of kind [`EntropyKind::N`].
+///
+/// Because [`entropy_codebook_wellformed`] enforces non-decreasing kinds,
+/// `cmd >= ENTROPY_FIRST_NEW` iff `ENTROPY_CODEBOOK[cmd].kind == EntropyKind::N`.
+pub const ENTROPY_FIRST_NEW: usize = first_of_kind_n(&ENTROPY_CODEBOOK);
+
+/// Find the first command byte of kind [`EntropyKind::N`].
+#[must_use]
+pub const fn first_of_kind_n(cb: &[EntropyEntry; ENTROPY_CODEBOOK_SIZE]) -> usize {
+    let mut c = 0usize;
+    while c < ENTROPY_CODEBOOK_SIZE && (cb[c].kind as u8) != (EntropyKind::N as u8) {
+        c += 1;
+    }
+    c
+}
+
+/// Verify Entropy codebook format invariants matching upstream `entropy::codebook_wellformed`.
+#[must_use]
+pub const fn entropy_codebook_wellformed(cb: &[EntropyEntry; ENTROPY_CODEBOOK_SIZE]) -> bool {
+    let mut lit_only = [false; ENTROPY_MAX_LIT + 1];
+    let mut cont = [false; ENTROPY_MAX_MATCH_LEN + 1];
+    let mut c = 0usize;
+    while c < ENTROPY_CODEBOOK_SIZE {
+        let entry = cb[c];
+        let lit = entry.lit as usize;
+        let len = entry.len as usize;
+        if lit > ENTROPY_MAX_LIT || len > ENTROPY_MAX_MATCH_LEN || lit + len == 0 {
+            return false;
+        }
+        if c > 0 && (cb[c - 1].kind as u8) > (entry.kind as u8) {
+            return false;
+        }
+        if (entry.kind as u8) == (EntropyKind::N as u8) && len < ENTROPY_MIN_NEW_TOK_MATCH_LEN {
+            return false;
+        }
+        if (entry.kind as u8) == (EntropyKind::R as u8) && len == 0 {
+            lit_only[lit] = true;
+        }
+        if (entry.kind as u8) == (EntropyKind::R as u8) && lit == 0 {
+            cont[len] = true;
+        }
+        c += 1;
+    }
+
+    let mut i = 1usize;
+    while i <= ENTROPY_MAX_LIT {
+        if !lit_only[i] {
+            return false;
+        }
+        i += 1;
+    }
+    let mut j = 1usize;
+    while j <= ENTROPY_MAX_MATCH_LEN {
+        if !cont[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Verify all 256 Entropy codebook entries are distinct `(kind, lit, len)` triples.
+#[must_use]
+pub const fn entropy_codebook_distinct(cb: &[EntropyEntry; ENTROPY_CODEBOOK_SIZE]) -> bool {
+    let mut i = 0usize;
+    while i < ENTROPY_CODEBOOK_SIZE {
+        let mut j = 0usize;
+        while j < i {
+            if (cb[i].kind as u8) == (cb[j].kind as u8)
+                && cb[i].lit == cb[j].lit
+                && cb[i].len == cb[j].len
+            {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Pre-packed Entropy command lookup table (`pack[2*c] = lit`, `pack[2*c+1] = lit + len`).
+#[derive(Copy, Clone, Debug)]
+#[repr(C, align(64))]
+pub struct EntropyDecodeTables {
+    /// Interleaved `[lit, lit + len]` pairs indexed by `2 * cmd`.
+    pub pack: [u8; ENTROPY_CODEBOOK_SIZE * 2],
+    /// Literal length for each command byte.
+    pub lit: [u8; ENTROPY_CODEBOOK_SIZE],
+    /// Match length for each command byte.
+    pub len: [u8; ENTROPY_CODEBOOK_SIZE],
+    /// Total bytes emitted (`lit + len`) for each command byte.
+    pub total: [u8; ENTROPY_CODEBOOK_SIZE],
+}
+
+impl EntropyDecodeTables {
+    #[must_use]
+    pub const fn from_codebook(cb: &[EntropyEntry; ENTROPY_CODEBOOK_SIZE]) -> Self {
+        let mut pack = [0u8; ENTROPY_CODEBOOK_SIZE * 2];
+        let mut lit = [0u8; ENTROPY_CODEBOOK_SIZE];
+        let mut len = [0u8; ENTROPY_CODEBOOK_SIZE];
+        let mut total = [0u8; ENTROPY_CODEBOOK_SIZE];
+        let mut c = 0usize;
+        while c < ENTROPY_CODEBOOK_SIZE {
+            let e = cb[c];
+            let t = e.lit + e.len;
+            pack[2 * c] = e.lit;
+            pack[2 * c + 1] = t;
+            lit[c] = e.lit;
+            len[c] = e.len;
+            total[c] = t;
+            c += 1;
+        }
+        Self {
+            pack,
+            lit,
+            len,
+            total,
+        }
+    }
+}
+
+/// Compile-time derived decode tables for [`ENTROPY_CODEBOOK`].
+pub const ENTROPY_TABLES: EntropyDecodeTables =
+    EntropyDecodeTables::from_codebook(&ENTROPY_CODEBOOK);
+
+const _: () = {
+    assert!(entropy_codebook_wellformed(&ENTROPY_CODEBOOK));
+    assert!(entropy_codebook_distinct(&ENTROPY_CODEBOOK));
+    assert!(ENTROPY_FIRST_NEW == 131);
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +717,22 @@ mod tests {
         assert_eq!(CODEBOOK_S[0xaf], HeavyEntry::new(HeavyKind::S, 1, 15));
         assert_eq!(CODEBOOK_S[0x13], HeavyEntry::new(HeavyKind::R, 0, 128));
         assert_eq!(CODEBOOK_S[0x10], HeavyEntry::new(HeavyKind::R, 0, 16));
+    }
+
+    #[test]
+    fn entropy_codebook_satisfies_format_invariants() {
+        assert!(entropy_codebook_wellformed(&ENTROPY_CODEBOOK));
+        assert!(entropy_codebook_distinct(&ENTROPY_CODEBOOK));
+        assert_eq!(ENTROPY_FIRST_NEW, 131);
+        for (c, entry) in ENTROPY_CODEBOOK.iter().enumerate() {
+            assert_eq!(entry.kind == EntropyKind::N, c >= ENTROPY_FIRST_NEW);
+            assert_eq!(ENTROPY_TABLES.lit[c], entry.lit);
+            assert_eq!(ENTROPY_TABLES.len[c], entry.len);
+            assert_eq!(ENTROPY_TABLES.total[c], entry.lit + entry.len);
+            assert_eq!(ENTROPY_TABLES.pack[2 * c], entry.lit);
+            assert_eq!(ENTROPY_TABLES.pack[2 * c + 1], entry.lit + entry.len);
+        }
+        // Documented in design/port/codec0.gpt62a.md: ramp256 L11 uses command 0xfd = N(0, 32).
+        assert_eq!(ENTROPY_CODEBOOK[0xfd], EntropyEntry::new(EntropyKind::N, 0, 32));
     }
 }
