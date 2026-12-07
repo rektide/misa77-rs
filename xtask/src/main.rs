@@ -40,8 +40,8 @@ enum Task {
         /// Path to upstream misa77 C++ checkout.
         #[arg(long)]
         ref_dir: Option<PathBuf>,
-        /// Comma-separated levels to cross-check (default: 1,2,3,4,5).
-        #[arg(long, default_value = "1,2,3,4,5")]
+        /// Comma-separated levels to cross-check (default: 1,2,3,4,5,6).
+        #[arg(long, default_value = "1,2,3,4,5,6")]
         levels: String,
         /// Cross-check Rust encode -> C++ decode (ASM=ON & ASM=OFF) for supported levels (default: true).
         #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true")]

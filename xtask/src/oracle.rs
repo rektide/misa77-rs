@@ -536,7 +536,7 @@ pub(crate) fn run_interop(
     let mut rust_to_cpp_on = 0usize;
     let mut rust_to_cpp_off = 0usize;
 
-    let is_rust_encode_level = |level: u8| matches!(level, 1..=5);
+    let is_rust_encode_level = |level: u8| matches!(level, 1..=6);
 
     let verify_rust_encode = |level: u8,
                               label: &str,
