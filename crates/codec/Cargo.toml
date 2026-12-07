@@ -1,0 +1,29 @@
+[package]
+name = "misa77"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure, safe, sans-IO Rust implementation of the misa77 0.9.0 compression format."
+keywords = ["compression", "misa77", "lossless", "codec", "no-std"]
+categories = ["compression", "encoding", "no-std"]
+
+[features]
+default = ["std"]
+alloc = []
+std = ["alloc", "fearless_simd?/std"]
+simd = ["dep:fearless_simd"]
+tracy = ["std", "dep:tracy-client", "dep:tracy-client-sys"]
+test-fixtures = ["alloc"]
+
+[dependencies]
+fearless_simd = { workspace = true, optional = true }
+tracy-client = { workspace = true, optional = true }
+tracy-client-sys = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "codec"
+harness = false

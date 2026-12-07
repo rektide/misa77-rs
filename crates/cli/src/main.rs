@@ -1,0 +1,385 @@
+//! `misa77` command-line codec, inspector, and warm-memory profiling driver.
+
+use std::{
+    fs,
+    hint::black_box,
+    io::{self, Read, Write},
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Instant,
+};
+
+use clap::{Parser, Subcommand};
+use misa77::{
+    DecodeConfig, Decoder, Format, Header, decode_into, light, unwrap_container_checked,
+};
+use serde::Serialize;
+use tempfile::NamedTempFile;
+
+#[derive(Parser)]
+#[command(
+    name = "misa77",
+    version,
+    about = "Pure safe Rust codec and profiling tool for misa77 0.9.0 streams."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+
+    /// Wait up to 30 seconds for a Tracy capture to attach before running.
+    #[cfg(feature = "tracy")]
+    #[arg(long, global = true)]
+    wait_for_tracy: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Decompress a .misa77 container (or --raw library stream) to a file or stdout.
+    Decompress {
+        /// Input path (- for stdin).
+        input: PathBuf,
+        /// Output path (- for stdout).
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Overwrite existing output file instead of refusing to clobber.
+        #[arg(short, long)]
+        force: bool,
+        /// Input is a raw library stream without the 6-byte MSA7 container header.
+        #[arg(long)]
+        raw: bool,
+        /// Maximum allowed decompressed size in bytes.
+        #[arg(long)]
+        max_output: Option<usize>,
+    },
+    /// Verify a .misa77 container (or --raw stream) in memory, optionally repeated for profiling.
+    Test {
+        /// Input path (- for stdin).
+        input: PathBuf,
+        /// Input is a raw library stream without the 6-byte MSA7 container header.
+        #[arg(long)]
+        raw: bool,
+        /// Repeat in-memory decode N times into a reused buffer (useful for Tracy/perf).
+        #[arg(long, default_value = "1")]
+        repeat: NonZeroU32,
+        /// Maximum allowed decompressed size in bytes.
+        #[arg(long)]
+        max_output: Option<usize>,
+    },
+    /// Inspect header metadata and stream shape statistics (tokens/KiB, distances, lengths).
+    Inspect {
+        /// Input path (- for stdin).
+        input: PathBuf,
+        /// Input is a raw library stream without the 6-byte MSA7 container header.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Warm in-memory decode timing harness matching xtask's C++ bench_raw JSON schema.
+    BenchRaw {
+        /// Raw misa77 library stream (.raw, without MSA7 container).
+        raw: PathBuf,
+        /// Expected plaintext file for pre-timing byte-for-byte verification.
+        plain: PathBuf,
+        /// Number of timed passes.
+        #[arg(long, default_value = "5")]
+        passes: usize,
+        /// Minimum wall duration per pass in milliseconds.
+        #[arg(long, default_value = "25")]
+        min_pass_ms: u64,
+    },
+}
+
+#[derive(Serialize)]
+struct BenchRawResult {
+    impl_name: &'static str,
+    plain_bytes: usize,
+    compressed_bytes: usize,
+    reps_per_pass: usize,
+    pass_ns: Vec<u64>,
+    median_ns: u64,
+    min_ns: u64,
+    max_ns: u64,
+    median_mb_s: f64,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("misa77: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> io::Result<()> {
+    #[cfg(feature = "tracy")]
+    let tracy = {
+        use std::time::Duration;
+        let client = tracy_client::Client::start();
+        if cli.wait_for_tracy {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !tracy_client::Client::is_connected() {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "no Tracy capture connected within 30s",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        client
+    };
+
+    let result = match cli.command {
+        Command::Decompress {
+            input,
+            output,
+            force,
+            raw,
+            max_output,
+        } => cmd_decompress(&input, &output, force, raw, max_output),
+        Command::Test {
+            input,
+            raw,
+            repeat,
+            max_output,
+        } => cmd_test(&input, raw, repeat.get(), max_output),
+        Command::Inspect { input, raw } => cmd_inspect(&input, raw),
+        Command::BenchRaw {
+            raw,
+            plain,
+            passes,
+            min_pass_ms,
+        } => cmd_bench_raw(&raw, &plain, passes.max(1), min_pass_ms.max(1)),
+    };
+
+    #[cfg(feature = "tracy")]
+    tracy.frame_mark();
+
+    result
+}
+
+fn read_input(path: &Path) -> io::Result<Vec<u8>> {
+    misa77::zone!("cli.read_input");
+    if path == Path::new("-") {
+        let mut buf = Vec::new();
+        io::stdin().read_to_end(&mut buf)?;
+        Ok(buf)
+    } else {
+        fs::read(path)
+    }
+}
+
+fn write_output(path: &Path, data: &[u8], force: bool) -> io::Result<()> {
+    misa77::zone!("cli.write_output");
+    if path == Path::new("-") {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(data)?;
+        stdout.flush()?;
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(data)?;
+    tmp.flush()?;
+    if force {
+        tmp.persist(path).map_err(|e| e.error)?;
+    } else {
+        tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    }
+    Ok(())
+}
+
+fn unwrap_if_needed(bytes: &[u8], raw: bool) -> io::Result<(Header, &[u8])> {
+    if raw {
+        let hdr = Header::parse(bytes)?;
+        Ok((hdr, bytes))
+    } else {
+        let (_ch, hdr, stream) = unwrap_container_checked(bytes)?;
+        Ok((hdr, stream))
+    }
+}
+
+fn cmd_decompress(
+    input: &Path,
+    output: &Path,
+    force: bool,
+    raw: bool,
+    max_output: Option<usize>,
+) -> io::Result<()> {
+    misa77::zone!("cli.decompress");
+    let src = read_input(input)?;
+    let (hdr, stream) = unwrap_if_needed(&src, raw)?;
+    let cfg = DecodeConfig {
+        max_output_size: max_output,
+    };
+    let n = cfg.checked_len(hdr)?;
+    let mut dst = vec![0u8; n];
+    let written = decode_into(stream, &mut dst)?;
+    debug_assert_eq!(written, n);
+    write_output(output, &dst[..written], force)
+}
+
+fn cmd_test(input: &Path, raw: bool, repeat: u32, max_output: Option<usize>) -> io::Result<()> {
+    misa77::zone!("cli.test");
+    let src = read_input(input)?;
+    let (hdr, stream) = unwrap_if_needed(&src, raw)?;
+    let cfg = DecodeConfig {
+        max_output_size: max_output,
+    };
+    let n = cfg.checked_len(hdr)?;
+    let mut dst = vec![0u8; n];
+    let mut decoder = Decoder::new();
+    for _ in 0..repeat {
+        let written = decoder.decode_into(stream, &mut dst)?;
+        black_box(written);
+    }
+    Ok(())
+}
+
+fn cmd_inspect(input: &Path, raw: bool) -> io::Result<()> {
+    let src = read_input(input)?;
+    let (container_desc, hdr, stream) = if raw {
+        (String::from("none (raw)"), Header::parse(&src)?, &src[..])
+    } else {
+        let (ch, hdr, stream) = unwrap_container_checked(&src)?;
+        (
+            format!("MSA7 v{} flags=0x{:02x}", ch.version as u8, ch.flags),
+            hdr,
+            stream,
+        )
+    };
+    let ratio = if hdr.uncompressed_len == 0 {
+        0.0
+    } else {
+        100.0 * (stream.len() as f64) / (hdr.uncompressed_len as f64)
+    };
+    println!("container:       {container_desc}");
+    println!("format:          {:?} (flags=0x{:02x})", hdr.format, hdr.format.flags());
+    println!("uncompressed:    {} B", hdr.uncompressed_len);
+    println!("stream:          {} B ({ratio:.2}%)", stream.len());
+    println!("small_mode:      {}", hdr.is_small());
+
+    if hdr.format == Format::Light {
+        let stats = light::inspect_stream(stream)?;
+        let kib = (stats.uncompressed_len as f64) / 1024.0;
+        let seq_per_kib = if kib > 0.0 {
+            (stats.sequences as f64) / kib
+        } else {
+            0.0
+        };
+        let mean_lit = if stats.sequences > 0 {
+            (stats.total_seq_literals as f64) / (stats.sequences as f64)
+        } else {
+            0.0
+        };
+        let mean_match = if stats.sequences > 0 {
+            (stats.total_match_bytes as f64) / (stats.sequences as f64)
+        } else {
+            0.0
+        };
+        println!("suffix_len:      {} B", stats.suffix_len);
+        println!("control_bytes:   {} B", stats.control_bytes);
+        println!("literal_bytes:   {} B", stats.literal_bytes);
+        println!("sequences:       {} ({seq_per_kib:.2} / KiB)", stats.sequences);
+        println!("ext_lit_seqs:    {}", stats.extended_literal_sequences);
+        println!("mean_lit_len:    {mean_lit:.2} B");
+        println!("mean_match_len:  {mean_match:.2} B");
+        println!(
+            "distance_range:  {}..={}",
+            stats.min_distance, stats.max_distance
+        );
+    }
+    Ok(())
+}
+
+fn cmd_bench_raw(raw_path: &Path, plain_path: &Path, passes: usize, min_pass_ms: u64) -> io::Result<()> {
+    let raw = fs::read(raw_path)?;
+    let plain = fs::read(plain_path)?;
+    let hdr = Header::parse(&raw)?;
+    let n = hdr.uncompressed_len_usize()?;
+    if n != plain.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("header len {n} != plain file len {}", plain.len()),
+        ));
+    }
+
+    // Pre-fault destination and verify exact decoded bytes once before timing.
+    let mut dst = vec![0xA5u8; n];
+    let mut decoder = Decoder::new();
+    let written = decoder.decode_into(&raw, &mut dst)?;
+    if written != n || dst != plain {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pre-timing verification mismatch",
+        ));
+    }
+
+    // Calibrate repetitions so each pass lasts at least `min_pass_ms`.
+    let target_ns = min_pass_ms.saturating_mul(1_000_000);
+    let mut reps = 1usize;
+    loop {
+        let t0 = Instant::now();
+        for _ in 0..reps {
+            let w = decoder.decode_into(black_box(&raw), black_box(&mut dst))?;
+            black_box(w);
+        }
+        let elapsed = t0.elapsed().as_nanos() as u64;
+        if elapsed >= target_ns || reps >= 1_000_000 {
+            break;
+        }
+        reps = if elapsed == 0 {
+            reps.saturating_mul(8)
+        } else {
+            let scaled = ((reps as u128 * target_ns as u128) / elapsed as u128) as usize;
+            scaled.max(reps + 1).min(reps.saturating_mul(8))
+        };
+    }
+
+    let mut pass_ns = Vec::with_capacity(passes);
+    for _ in 0..passes {
+        let t0 = Instant::now();
+        for _ in 0..reps {
+            let w = decoder.decode_into(black_box(&raw), black_box(&mut dst))?;
+            black_box(w);
+        }
+        let per_call = (t0.elapsed().as_nanos() / reps as u128) as u64;
+        pass_ns.push(per_call.max(1));
+    }
+
+    let mut sorted = pass_ns.clone();
+    sorted.sort_unstable();
+    let median_ns = sorted[sorted.len() / 2];
+    let min_ns = sorted[0];
+    let max_ns = *sorted.last().unwrap();
+    let median_mb_s = (plain.len() as f64) / (median_ns as f64) * 1_000.0; // decimal MB/s
+
+    let impl_name = if cfg!(feature = "simd") {
+        "rust-simd"
+    } else {
+        "rust-scalar"
+    };
+    let result = BenchRawResult {
+        impl_name,
+        plain_bytes: plain.len(),
+        compressed_bytes: raw.len(),
+        reps_per_pass: reps,
+        pass_ns,
+        median_ns,
+        min_ns,
+        max_ns,
+        median_mb_s,
+    };
+    println!(
+        "{}",
+        serde_json::to_string(&result).map_err(io::Error::other)?
+    );
+    Ok(())
+}

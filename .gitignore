@@ -1,4 +1,7 @@
 
+# Rust / Cargo build outputs
+/target/
+
 # Beads / Dolt files (added by bd init)
 .dolt/
 *.db
