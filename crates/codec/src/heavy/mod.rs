@@ -10,5 +10,5 @@ pub use decode::{
     decode_scalar, inspect_stream,
 };
 #[cfg(feature = "alloc")]
-pub use encode::HeavyEncodeScratch;
+pub use encode::{HeavyEncodeScratch, encode_l6, encode_l6_scalar};
 pub use writer::{CODEBOOK_S_LIM, HeavyToken, HeavyWriter, codebook_for_size, write_small};

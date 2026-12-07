@@ -153,13 +153,14 @@ pub fn encode_container_vec(src: &[u8], cfg: EncodeConfig) -> Result<Vec<u8>, Er
 
 /// Reusable sans-IO encoder workspace.
 ///
-/// Retains the Light hash table across calls so steady-state encode loops perform
-/// zero per-call hash-table reallocations.
+/// Retains Light hash tables and Heavy SA-IS/DP workspaces across calls so
+/// steady-state encode loops avoid per-call scratch reallocations.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Default)]
 pub struct Encoder {
     config: EncodeConfig,
     light_scratch: light::EncodeScratch,
+    heavy_scratch: heavy::HeavyEncodeScratch,
 }
 
 #[cfg(feature = "alloc")]
@@ -170,6 +171,7 @@ impl Encoder {
         Self {
             config,
             light_scratch: light::EncodeScratch::new(),
+            heavy_scratch: heavy::HeavyEncodeScratch::new(),
         }
     }
 
@@ -187,7 +189,7 @@ impl Encoder {
     const fn is_level_supported(level: Level) -> bool {
         matches!(
             level,
-            Level::L1 | Level::L2 | Level::L3 | Level::L4 | Level::L5
+            Level::L1 | Level::L2 | Level::L3 | Level::L4 | Level::L5 | Level::L6
         )
     }
 
@@ -200,6 +202,7 @@ impl Encoder {
             Level::L3 => light::encode_l3(src, dst, &mut self.light_scratch),
             Level::L4 => light::encode_l4(src, dst, &mut self.light_scratch),
             Level::L5 => light::encode_l5(src, dst, &mut self.light_scratch),
+            Level::L6 => heavy::encode_l6(src, dst, &mut self.heavy_scratch),
             other => Err(Error::UnsupportedLevel(other)),
         }
     }
@@ -296,13 +299,20 @@ mod tests {
         assert_eq!(decoded, plain);
 
         let mut enc = Encoder::new(cfg);
-        for implemented in [Level::L1, Level::L2, Level::L3, Level::L4, Level::L5] {
+        for implemented in [
+            Level::L1,
+            Level::L2,
+            Level::L3,
+            Level::L4,
+            Level::L5,
+            Level::L6,
+        ] {
             enc.set_level(implemented);
             let cont = encode_container_vec(&plain, EncodeConfig { level: implemented }).unwrap();
             let decoded = decode_container_vec(&cont, DecodeConfig::default()).unwrap();
             assert_eq!(decoded, plain);
         }
-        for unimpl in [Level::L6, Level::L11, Level::L12, Level::L13] {
+        for unimpl in [Level::L11, Level::L12, Level::L13] {
             enc.set_level(unimpl);
             assert_eq!(
                 enc.encode_into(&plain, &mut [0u8; 512]),
