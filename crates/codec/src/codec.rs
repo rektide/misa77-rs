@@ -1,10 +1,12 @@
-//! Top-level sans-IO codec entry points and reusable `Decoder` workspace.
+//! Top-level sans-IO codec entry points and reusable `Decoder` / `Encoder` workspaces.
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 #[cfg(feature = "alloc")]
-use crate::wire::DecodeConfig;
+use crate::wire::{
+    CONTAINER_HEADER_SIZE, ContainerHeader, DecodeConfig, EncodeConfig, Level, compress_bound,
+};
 use crate::{
     error::Error,
     heavy, light,
@@ -89,5 +91,205 @@ impl Decoder {
         let written = self.decode_into(src, dst)?;
         dst.truncate(written);
         Ok(written)
+    }
+}
+
+/// Encode `src` into a raw `misa77` stream in `dst`, returning exact bytes written.
+///
+/// Allocates a temporary encoder workspace for this call; prefer [`Encoder`] when
+/// compressing multiple buffers to reuse the hash table without reallocation.
+#[cfg(feature = "alloc")]
+pub fn encode_into(src: &[u8], dst: &mut [u8], cfg: EncodeConfig) -> Result<usize, Error> {
+    let mut encoder = Encoder::new(cfg);
+    encoder.encode_into(src, dst)
+}
+
+/// Encode `src` into a newly allocated raw `misa77` stream `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_vec(src: &[u8], cfg: EncodeConfig) -> Result<Vec<u8>, Error> {
+    let mut encoder = Encoder::new(cfg);
+    let mut out = Vec::new();
+    encoder.encode_into_vec(src, &mut out)?;
+    Ok(out)
+}
+
+/// Encode `src` into an `MSA7` `.misa77` container in `dst`, returning exact bytes written.
+#[cfg(feature = "alloc")]
+pub fn encode_container_into(
+    src: &[u8],
+    dst: &mut [u8],
+    cfg: EncodeConfig,
+) -> Result<usize, Error> {
+    let mut encoder = Encoder::new(cfg);
+    encoder.encode_container_into(src, dst)
+}
+
+/// Encode `src` into a newly allocated `MSA7` `.misa77` container `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_container_vec(src: &[u8], cfg: EncodeConfig) -> Result<Vec<u8>, Error> {
+    let mut encoder = Encoder::new(cfg);
+    let mut out = Vec::new();
+    encoder.encode_container_into_vec(src, &mut out)?;
+    Ok(out)
+}
+
+/// Reusable sans-IO encoder workspace.
+///
+/// Retains the Light hash table across calls so steady-state encode loops perform
+/// zero per-call hash-table reallocations.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Default)]
+pub struct Encoder {
+    config: EncodeConfig,
+    light_scratch: light::EncodeScratch,
+}
+
+#[cfg(feature = "alloc")]
+impl Encoder {
+    /// Create a reusable encoder configured with `config`.
+    #[must_use]
+    pub const fn new(config: EncodeConfig) -> Self {
+        Self {
+            config,
+            light_scratch: light::EncodeScratch::new(),
+        }
+    }
+
+    /// Update the active compression level without discarding reusable scratch.
+    pub fn set_level(&mut self, level: Level) {
+        self.config.level = level;
+    }
+
+    /// Currently configured compression level.
+    #[must_use]
+    pub const fn level(&self) -> Level {
+        self.config.level
+    }
+
+    /// Encode `src` into a raw `misa77` stream in `dst`, returning exact bytes written.
+    pub fn encode_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+        crate::zone!("misa77.compress");
+        match self.config.level {
+            Level::L3 => light::encode_l3(src, dst, &mut self.light_scratch),
+            other => Err(Error::UnsupportedLevel(other)),
+        }
+    }
+
+    /// Encode `src` into a raw `misa77` stream in `dst`, reusing its capacity when sufficient.
+    pub fn encode_into_vec(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<usize, Error> {
+        if self.config.level != Level::L3 {
+            return Err(Error::UnsupportedLevel(self.config.level));
+        }
+        let bound_u64 = compress_bound(src.len() as u64, self.config.level)?;
+        let bound = usize::try_from(bound_u64)
+            .map_err(|_| Error::SourceTooLarge(src.len() as u64))?;
+        dst.resize(bound, 0);
+        let written = self.encode_into(src, dst)?;
+        dst.truncate(written);
+        Ok(written)
+    }
+
+    /// Encode `src` into an `MSA7` `.misa77` container in `dst`, returning exact bytes written.
+    pub fn encode_container_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+        if self.config.level != Level::L3 {
+            return Err(Error::UnsupportedLevel(self.config.level));
+        }
+        if dst.len() < CONTAINER_HEADER_SIZE {
+            let bound = compress_bound(src.len() as u64, self.config.level)
+                .ok()
+                .and_then(|b| usize::try_from(b).ok())
+                .and_then(|b| b.checked_add(CONTAINER_HEADER_SIZE))
+                .unwrap_or(CONTAINER_HEADER_SIZE);
+            return Err(Error::OutputBufferTooSmall {
+                needed: bound,
+                available: dst.len(),
+            });
+        }
+        let ch = ContainerHeader {
+            version: self.config.level.container_version(),
+            flags: 0,
+        };
+        dst[..CONTAINER_HEADER_SIZE].copy_from_slice(&ch.to_bytes());
+        let inner = self
+            .encode_into(src, &mut dst[CONTAINER_HEADER_SIZE..])
+            .map_err(|err| match err {
+                Error::OutputBufferTooSmall { needed, available } => Error::OutputBufferTooSmall {
+                    needed: needed.saturating_add(CONTAINER_HEADER_SIZE),
+                    available: available.saturating_add(CONTAINER_HEADER_SIZE),
+                },
+                other => other,
+            })?;
+        Ok(CONTAINER_HEADER_SIZE + inner)
+    }
+
+    /// Encode `src` into an `MSA7` `.misa77` container in `dst`, reusing its capacity.
+    pub fn encode_container_into_vec(
+        &mut self,
+        src: &[u8],
+        dst: &mut Vec<u8>,
+    ) -> Result<usize, Error> {
+        if self.config.level != Level::L3 {
+            return Err(Error::UnsupportedLevel(self.config.level));
+        }
+        let bound_u64 = compress_bound(src.len() as u64, self.config.level)?;
+        let bound = usize::try_from(bound_u64)
+            .ok()
+            .and_then(|b| b.checked_add(CONTAINER_HEADER_SIZE))
+            .ok_or(Error::SourceTooLarge(src.len() as u64))?;
+        dst.resize(bound, 0);
+        let written = self.encode_container_into(src, dst)?;
+        dst.truncate(written);
+        Ok(written)
+    }
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::*;
+    use crate::{fixtures, wire::ContainerVersion};
+
+    #[test]
+    fn encoder_api_container_and_unsupported_levels() {
+        let plain = fixtures::ramp256();
+        let cfg = EncodeConfig { level: Level::L3 };
+
+        let raw = encode_vec(&plain, cfg).unwrap();
+        assert_eq!(raw, fixtures::worked_ramp256_l3_raw());
+
+        let cont = encode_container_vec(&plain, cfg).unwrap();
+        assert_eq!(cont.len(), CONTAINER_HEADER_SIZE + raw.len());
+        let (ch, hdr, stream) = unwrap_container_checked(&cont).unwrap();
+        assert_eq!(ch.version, ContainerVersion::Light);
+        assert_eq!(hdr.uncompressed_len, 256);
+        assert_eq!(stream, &raw[..]);
+
+        let decoded = decode_container_vec(&cont, DecodeConfig::default()).unwrap();
+        assert_eq!(decoded, plain);
+
+        let mut enc = Encoder::new(cfg);
+        for unimpl in [
+            Level::L1,
+            Level::L2,
+            Level::L4,
+            Level::L5,
+            Level::L6,
+            Level::L11,
+            Level::L12,
+            Level::L13,
+        ] {
+            enc.set_level(unimpl);
+            assert_eq!(
+                enc.encode_into(&plain, &mut [0u8; 512]),
+                Err(Error::UnsupportedLevel(unimpl))
+            );
+            assert_eq!(
+                encode_vec(&plain, EncodeConfig { level: unimpl }),
+                Err(Error::UnsupportedLevel(unimpl))
+            );
+            assert_eq!(
+                encode_container_vec(&plain, EncodeConfig { level: unimpl }),
+                Err(Error::UnsupportedLevel(unimpl))
+            );
+        }
     }
 }

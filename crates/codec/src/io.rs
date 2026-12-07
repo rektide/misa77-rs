@@ -11,9 +11,11 @@ use std::{
 };
 
 use crate::{
-    codec::Decoder,
+    codec::{Decoder, encode_container_vec, encode_vec},
     error::Error,
-    wire::{CONTAINER_HEADER_SIZE, ContainerHeader, DecodeConfig, HEADER_SIZE, Header},
+    wire::{
+        CONTAINER_HEADER_SIZE, ContainerHeader, DecodeConfig, EncodeConfig, HEADER_SIZE, Header,
+    },
 };
 
 impl From<Error> for io::Error {
@@ -74,4 +76,59 @@ pub fn decode_container_reader<R: Read, W: Write>(
     let n = decoder.decode_into_vec(&stream, &mut output, cfg)?;
     w.write_all(&output[..n])?;
     Ok(n as u64)
+}
+
+/// Read plaintext from `r`, encode a raw `misa77` stream, and write it to `w`.
+pub fn encode_reader<R: Read, W: Write>(
+    mut r: R,
+    mut w: W,
+    cfg: EncodeConfig,
+) -> io::Result<u64> {
+    let mut input = Vec::new();
+    r.read_to_end(&mut input)?;
+    let encoded = encode_vec(&input, cfg)?;
+    w.write_all(&encoded)?;
+    Ok(encoded.len() as u64)
+}
+
+/// Read plaintext from `r`, encode an `MSA7` `.misa77` container, and write it to `w`.
+pub fn encode_container_reader<R: Read, W: Write>(
+    mut r: R,
+    mut w: W,
+    cfg: EncodeConfig,
+) -> io::Result<u64> {
+    let mut input = Vec::new();
+    r.read_to_end(&mut input)?;
+    let encoded = encode_container_vec(&input, cfg)?;
+    w.write_all(&encoded)?;
+    Ok(encoded.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{fixtures, wire::Level};
+
+    #[test]
+    fn io_roundtrip_raw_and_container() {
+        let plain = fixtures::ramp256();
+        let ecfg = EncodeConfig { level: Level::L3 };
+        let dcfg = DecodeConfig::default();
+
+        let mut raw = Vec::new();
+        let raw_n = encode_reader(&plain[..], &mut raw, ecfg).unwrap();
+        assert_eq!(raw_n as usize, 128);
+        let mut dec_raw = Vec::new();
+        let dec_n = decode_reader(&raw[..], &mut dec_raw, dcfg).unwrap();
+        assert_eq!(dec_n as usize, plain.len());
+        assert_eq!(dec_raw, plain);
+
+        let mut cont = Vec::new();
+        let cont_n = encode_container_reader(&plain[..], &mut cont, ecfg).unwrap();
+        assert_eq!(cont_n as usize, 134);
+        let mut dec_cont = Vec::new();
+        let dec_cn = decode_container_reader(&cont[..], &mut dec_cont, dcfg).unwrap();
+        assert_eq!(dec_cn as usize, plain.len());
+        assert_eq!(dec_cont, plain);
+    }
 }

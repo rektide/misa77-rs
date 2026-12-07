@@ -1,6 +1,6 @@
 use core::fmt;
 
-use crate::wire::{ContainerVersion, Format};
+use crate::wire::{ContainerVersion, Format, Level};
 
 /// Errors returned by the sans-IO `misa77` codec and framing layer.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -31,6 +31,8 @@ pub enum Error {
     TrailingInput { consumed: usize, total: usize },
     /// Compression level is not in `1..=6` or `11..=13`.
     InvalidLevel(i32),
+    /// Valid compression level not yet implemented in this build.
+    UnsupportedLevel(Level),
     /// Source size exceeds `MAX_SRC_SIZE`.
     SourceTooLarge(u64),
     /// Valid wire format not yet implemented in this build.
@@ -112,6 +114,9 @@ impl fmt::Display for Error {
                 write!(f, "trailing input: consumed {consumed} of {total} bytes")
             }
             Self::InvalidLevel(l) => write!(f, "invalid compression level: {l}"),
+            Self::UnsupportedLevel(level) => {
+                write!(f, "compression level not yet implemented: L{}", level.as_u8())
+            }
             Self::SourceTooLarge(n) => write!(f, "source size too large: {n}"),
             Self::UnsupportedFormat(fmt_kind) => {
                 write!(f, "format not yet implemented: {fmt_kind:?}")

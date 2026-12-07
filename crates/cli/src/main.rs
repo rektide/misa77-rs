@@ -12,7 +12,8 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use misa77::{
-    DecodeConfig, Decoder, Format, Header, decode_into, heavy, light, unwrap_container_checked,
+    DecodeConfig, Decoder, EncodeConfig, Format, Header, Level, decode_into, encode_container_vec,
+    encode_vec, heavy, light, unwrap_container_checked,
 };
 use serde::Serialize;
 use tempfile::NamedTempFile;
@@ -35,6 +36,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Compress a file (or stdin) into a .misa77 container (or --raw library stream).
+    Compress {
+        /// Input path (- for stdin).
+        input: PathBuf,
+        /// Output path (- for stdout).
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Compression level (1-6, 11-13; currently implemented: 3).
+        #[arg(short, long, default_value = "3")]
+        level: i32,
+        /// Overwrite existing output file instead of refusing to clobber.
+        #[arg(short, long)]
+        force: bool,
+        /// Emit a raw library stream without the 6-byte MSA7 container header.
+        #[arg(long)]
+        raw: bool,
+    },
     /// Decompress a .misa77 container (or --raw library stream) to a file or stdout.
     Decompress {
         /// Input path (- for stdin).
@@ -134,6 +152,13 @@ fn run(cli: Cli) -> io::Result<()> {
     };
 
     let result = match cli.command {
+        Command::Compress {
+            input,
+            output,
+            level,
+            force,
+            raw,
+        } => cmd_compress(&input, &output, level, force, raw),
         Command::Decompress {
             input,
             output,
@@ -204,6 +229,25 @@ fn unwrap_if_needed(bytes: &[u8], raw: bool) -> io::Result<(Header, &[u8])> {
         let (_ch, hdr, stream) = unwrap_container_checked(bytes)?;
         Ok((hdr, stream))
     }
+}
+
+fn cmd_compress(
+    input: &Path,
+    output: &Path,
+    level: i32,
+    force: bool,
+    raw: bool,
+) -> io::Result<()> {
+    misa77::zone!("cli.compress");
+    let lvl = Level::from_i32(level)?;
+    let cfg = EncodeConfig { level: lvl };
+    let src = read_input(input)?;
+    let encoded = if raw {
+        encode_vec(&src, cfg)?
+    } else {
+        encode_container_vec(&src, cfg)?
+    };
+    write_output(output, &encoded, force)
 }
 
 fn cmd_decompress(

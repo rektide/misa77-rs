@@ -41,7 +41,10 @@ pub mod light;
 pub mod wire;
 
 #[cfg(feature = "alloc")]
-pub use codec::{Decoder, decode_container_vec, decode_vec};
+pub use codec::{
+    Decoder, Encoder, decode_container_vec, decode_vec, encode_container_into,
+    encode_container_vec, encode_into, encode_vec,
+};
 pub use codec::{decode_container_into, decode_into};
 pub use error::{CorruptKind, Error};
 pub use wire::{
