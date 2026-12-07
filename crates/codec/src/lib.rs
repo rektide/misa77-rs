@@ -40,6 +40,8 @@ pub mod io;
 pub mod light;
 #[cfg(feature = "simd")]
 pub mod simd;
+#[cfg(feature = "alloc")]
+pub mod suffix;
 pub mod wire;
 
 #[cfg(feature = "alloc")]

@@ -1,19 +1,22 @@
 //! Light format encoders (levels 1–5) and shared reusable scratch workspace.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 
 pub mod blitz;
 pub mod keen;
 pub mod loose;
+pub mod optimal;
 pub mod swift;
 
 pub use blitz::{encode_l1, encode_l1_scalar};
 pub use keen::{encode_l4, encode_l4_scalar};
 pub use loose::{encode_l3, encode_l3_scalar, row_mask_scalar};
+pub use optimal::{encode_l5, encode_l5_scalar};
 pub use swift::{encode_l2, encode_l2_scalar};
 
 use keen::HASHTAB_WID as L4_WID;
 use loose::Row;
+use optimal::OptimalScratch;
 
 /// Reusable heap workspace for all Light encoders (levels 1–5), eliminating per-call
 /// hash-table and scratch allocations across repeated [`crate::Encoder`] calls.
@@ -29,6 +32,8 @@ pub struct EncodeScratch {
     pub(crate) l4_buckets: Vec<[u16; L4_WID]>,
     /// Per-bucket ring-buffer write cursors (shared by L3 and L4).
     pub(crate) hashtab_idx: Vec<u8>,
+    /// Lazily allocated SA-IS + DP workspace for L5 (`light_optimal`).
+    pub(crate) l5_optimal: Option<Box<OptimalScratch>>,
 }
 
 impl EncodeScratch {
@@ -41,6 +46,7 @@ impl EncodeScratch {
             hashtab: Vec::new(),
             l4_buckets: Vec::new(),
             hashtab_idx: Vec::new(),
+            l5_optimal: None,
         }
     }
 
@@ -99,6 +105,11 @@ impl EncodeScratch {
             self.hashtab_idx.resize(len, 0);
         }
         (&mut self.l4_buckets[..len], &mut self.hashtab_idx[..len])
+    }
+
+    /// Return the reusable L5 (`light_optimal`) workspace, allocating it once lazily.
+    pub(crate) fn prepare_l5(&mut self) -> &mut OptimalScratch {
+        self.l5_optimal.get_or_insert_with(Box::default)
     }
 }
 
