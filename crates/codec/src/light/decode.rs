@@ -1,4 +1,4 @@
-//! Light format decoder (exact scalar semantic oracle + stream inspection).
+//! Light format decoder (safe fast path, exact scalar semantic oracle, and stream inspection).
 
 use crate::{
     copy::copy_match_non_overlapping,
@@ -16,6 +16,10 @@ pub const MIN_MATCH_LEN: usize = 4;
 pub const MAX_MATCH_LEN: usize = 32;
 /// Minimum raw trailing literal suffix length.
 pub const LITERAL_SUFFIX_MIN: usize = 32;
+
+const DEC_LITERAL_COPY: usize = 16;
+const VECTOR_WIDTH: usize = 32;
+const RED_SLACK: usize = 8;
 
 /// Non-timed structural statistics for a valid Light stream (`misa77 inspect`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -39,7 +43,302 @@ pub struct LightStats {
 ///
 /// Zero heap allocation (`#![no_std]` compatible).
 pub fn decode_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-    decode_scalar(src, dst)
+    decode_fast(src, dst)
+}
+
+#[inline(always)]
+fn copy16(src: &[u8], s_off: usize, dst: &mut [u8], d_off: usize) {
+    let chunk: [u8; 16] = src[s_off..s_off + 16].try_into().unwrap();
+    dst[d_off..d_off + 16].copy_from_slice(&chunk);
+}
+
+#[inline(always)]
+fn copy32(src: &[u8], s_off: usize, dst: &mut [u8], d_off: usize) {
+    let chunk: [u8; 32] = src[s_off..s_off + 32].try_into().unwrap();
+    dst[d_off..d_off + 32].copy_from_slice(&chunk);
+}
+
+#[inline(always)]
+fn copy_match32(dst: &mut [u8], out: usize, dist: usize) {
+    let src_start = out - dist;
+    let chunk: [u8; 32] = dst[src_start..src_start + 32].try_into().unwrap();
+    dst[out..out + 32].copy_from_slice(&chunk);
+}
+
+#[inline(always)]
+fn copy_literals_fast(src: &[u8], back: usize, dst: &mut [u8], out: usize, lit_len: usize) {
+    if lit_len <= DEC_LITERAL_COPY {
+        copy16(src, back, dst, out);
+    } else if lit_len <= VECTOR_WIDTH {
+        copy32(src, back, dst, out);
+    } else {
+        dst[out..out + lit_len].copy_from_slice(&src[back..back + lit_len]);
+    }
+}
+
+#[inline(always)]
+fn guarded_step(
+    src: &[u8],
+    dst: &mut [u8],
+    front: &mut usize,
+    back: &mut usize,
+    out: &mut usize,
+    loop_limit: usize,
+) -> Result<(), Error> {
+    if *back - *front < 3 {
+        return Err(Error::Corrupt(CorruptKind::CursorOverlap));
+    }
+    let token = src[*front];
+    let raw_lit = (token >> 5) as usize;
+    let rm1 = (token & 0x1F).wrapping_sub(1);
+    if rm1 >= (MAX_MATCH_LEN - MIN_MATCH_LEN + 1) as u8 {
+        return Err(Error::Corrupt(CorruptKind::InvalidMatchLength));
+    }
+    let match_len = rm1 as usize + MIN_MATCH_LEN;
+    let offset = u16::from_le_bytes([src[*front + 1], src[*front + 2]]) as usize;
+    let dist = MIN_DIS + offset;
+    *front += 3;
+
+    let mut lit_len = raw_lit;
+    if raw_lit == 7 {
+        loop {
+            if *front >= *back {
+                return Err(Error::Corrupt(CorruptKind::CursorOverlap));
+            }
+            let ext = src[*front] as usize;
+            *front += 1;
+            lit_len = lit_len
+                .checked_add(ext)
+                .ok_or(Error::Corrupt(CorruptKind::CursorOverlap))?;
+            if ext < 255 {
+                break;
+            }
+        }
+    }
+
+    if lit_len > *back - *front {
+        return Err(Error::Corrupt(CorruptKind::CursorOverlap));
+    }
+
+    let after_lit = out
+        .checked_add(lit_len)
+        .ok_or(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary))?;
+    let after_match = after_lit
+        .checked_add(match_len)
+        .ok_or(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary))?;
+    if after_match > loop_limit {
+        return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+    }
+
+    *back -= lit_len;
+    copy_literals_fast(src, *back, dst, *out, lit_len);
+    *out = after_lit;
+
+    if dist > *out {
+        return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+    }
+    copy_match32(dst, *out, dist);
+    *out = after_match;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fast_loop_extended_step(
+    src: &[u8],
+    dst: &mut [u8],
+    mut front: usize,
+    mut back: usize,
+    mut out: usize,
+    loop_limit: usize,
+    dist: usize,
+    match_len: usize,
+) -> Result<(usize, usize, usize), Error> {
+    let mut lit_len = 7usize;
+    loop {
+        if front >= back {
+            return Err(Error::Corrupt(CorruptKind::CursorOverlap));
+        }
+        let ext = src[front] as usize;
+        front += 1;
+        lit_len = lit_len
+            .checked_add(ext)
+            .ok_or(Error::Corrupt(CorruptKind::CursorOverlap))?;
+        if ext < 255 {
+            break;
+        }
+    }
+    if lit_len > back - front {
+        return Err(Error::Corrupt(CorruptKind::CursorOverlap));
+    }
+    let after_lit = out
+        .checked_add(lit_len)
+        .ok_or(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary))?;
+    let after_match = after_lit
+        .checked_add(match_len)
+        .ok_or(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary))?;
+    if after_match > loop_limit {
+        return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+    }
+    back -= lit_len;
+    copy_literals_fast(src, back, dst, out, lit_len);
+    out = after_lit;
+    copy_match32(dst, out, dist);
+    out = after_match;
+    Ok((front, back, out))
+}
+
+#[inline(never)]
+fn decode_fast_main_loop(
+    src: &[u8],
+    dst: &mut [u8],
+    mut front: usize,
+    mut back: usize,
+    mut out: usize,
+    loop_limit: usize,
+    red: usize,
+) -> Result<(usize, usize, usize), Error> {
+    let Some(dst_red) = dst.len().checked_sub(RED_SLACK + LITERAL_SUFFIX_MIN) else {
+        return Ok((front, back, out));
+    };
+    let red = red.min(dst_red);
+    while front < back && out < red {
+        let ctrl: [u8; 3] = src[front..front + 3].try_into().unwrap();
+        let token = ctrl[0];
+        let raw_lit = (token >> 5) as usize;
+        let rm1 = (token & 0x1F).wrapping_sub(1);
+        if rm1 >= (MAX_MATCH_LEN - MIN_MATCH_LEN + 1) as u8 {
+            return Err(Error::Corrupt(CorruptKind::InvalidMatchLength));
+        }
+        let match_len = rm1 as usize + MIN_MATCH_LEN;
+        let dist = MIN_DIS + u16::from_le_bytes([ctrl[1], ctrl[2]]) as usize;
+        front += 3;
+
+        if raw_lit == 7 {
+            let (nf, nb, no) = fast_loop_extended_step(
+                src, dst, front, back, out, loop_limit, dist, match_len,
+            )?;
+            front = nf;
+            back = nb;
+            out = no;
+            continue;
+        }
+
+        back -= raw_lit;
+        copy16(src, back, dst, out);
+        out += raw_lit;
+
+        copy_match32(dst, out, dist);
+        out += match_len;
+    }
+    Ok((front, back, out))
+}
+/// Safe fixed-width fast decoder for Light streams (`#![forbid(unsafe_code)]`).
+///
+/// Uses a guarded prefix (first `MAX_DIS = 65_568` bytes), a tight
+/// fixed-width `[u8; 16]` literal / `[u8; 32]` match hot loop up to
+/// `loop_limit - 8`, and a guarded tail, while preserving exact validation
+/// equivalence with [`decode_scalar`].
+pub fn decode_fast(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+    crate::zone!("light.decode");
+    let hdr = Header::parse(src)?;
+    if hdr.format != Format::Light {
+        return Err(Error::InvalidFlags(hdr.format.flags()));
+    }
+    decode_fast_with_header(src, dst, hdr)
+}
+
+pub(crate) fn decode_fast_with_header(
+    src: &[u8],
+    dst: &mut [u8],
+    hdr: Header,
+) -> Result<usize, Error> {
+    let n = hdr.uncompressed_len_usize()?;
+    if dst.len() < n {
+        return Err(Error::OutputBufferTooSmall {
+            needed: n,
+            available: dst.len(),
+        });
+    }
+
+    if hdr.uncompressed_len <= LIGHT_SMALL_LIM {
+        let needed = HEADER_SIZE + n;
+        if src.len() < needed {
+            return Err(Error::InputTooShort {
+                needed,
+                actual: src.len(),
+            });
+        }
+        if src.len() > needed {
+            return Err(Error::TrailingInput {
+                consumed: needed,
+                total: src.len(),
+            });
+        }
+        dst[..n].copy_from_slice(&src[HEADER_SIZE..needed]);
+        return Ok(n);
+    }
+
+    if src.len() < 16 {
+        return Err(Error::InputTooShort {
+            needed: 16,
+            actual: src.len(),
+        });
+    }
+
+    let suffix_u64 = u64::from_le_bytes([
+        src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
+    ]);
+    let payload_len = (src.len() - 16) as u64;
+    if suffix_u64 < LITERAL_SUFFIX_MIN as u64
+        || suffix_u64 > hdr.uncompressed_len
+        || suffix_u64 > payload_len
+    {
+        return Err(Error::Corrupt(CorruptKind::InvalidSuffixLength));
+    }
+    let suffix_len = suffix_u64 as usize;
+    let loop_limit = n - suffix_len;
+    let dst = &mut dst[..n];
+
+    let mut front = 16usize;
+    let mut back = src.len() - suffix_len;
+    let mut out = 0usize;
+
+    {
+        crate::zone!("light.decode.sequences");
+        let prefix_end = MAX_DIS.min(loop_limit);
+        while front < back && out < prefix_end {
+            guarded_step(src, dst, &mut front, &mut back, &mut out, loop_limit)?;
+        }
+
+        if dst.len() >= RED_SLACK + LITERAL_SUFFIX_MIN && out >= MAX_DIS {
+            let red = loop_limit
+                .saturating_sub(RED_SLACK)
+                .min(dst.len() - (RED_SLACK + LITERAL_SUFFIX_MIN));
+            if front < back && out < red {
+                (front, back, out) =
+                    decode_fast_main_loop(src, dst, front, back, out, loop_limit, red)?;
+            }
+        }
+
+        while front < back {
+            guarded_step(src, dst, &mut front, &mut back, &mut out, loop_limit)?;
+        }
+    }
+
+    if front != back {
+        return Err(Error::Corrupt(CorruptKind::CursorOverlap));
+    }
+    if out != loop_limit {
+        return Err(Error::Corrupt(CorruptKind::OutputSizeMismatch));
+    }
+
+    {
+        crate::zone!("light.decode.suffix");
+        dst[loop_limit..n].copy_from_slice(&src[src.len() - suffix_len..]);
+    }
+    Ok(n)
 }
 
 /// Exact scalar semantic oracle for Light decoding.
@@ -486,5 +785,123 @@ mod tests {
                 available: 255
             })
         );
+    }
+
+    fn assert_fast_matches_scalar(stream: &[u8], dst_len: usize) {
+        let mut dst_fast = vec![0xA5u8; dst_len];
+        let mut dst_scalar = vec![0xA5u8; dst_len];
+        let r_fast = decode_fast(stream, &mut dst_fast);
+        let r_scalar = decode_scalar(stream, &mut dst_scalar);
+        assert_eq!(
+            r_fast.is_ok(),
+            r_scalar.is_ok(),
+            "accept/reject mismatch: fast={r_fast:?} scalar={r_scalar:?}"
+        );
+        if let (Ok(nf), Ok(ns)) = (r_fast, r_scalar) {
+            assert_eq!(nf, ns);
+            assert_eq!(dst_fast[..nf], dst_scalar[..ns]);
+        }
+    }
+
+    #[test]
+    fn fast_matches_scalar_across_prefix_main_and_tail() {
+        // Construct a stream > MAX_DIS (65_568) that exercises:
+        // - prefix loop (< 65_568)
+        // - fast main loop (lit_len 0..=6, extended literals 7, 16, 17, 32, 33, 262, matches 4..=32)
+        // - distances MIN_DIS (33), 64, 4096, MAX_DIS (65_568)
+        // - guarded tail (within RED_SLACK=8 of loop_limit)
+        // - exact 32-byte suffix and exact-sized dst buffer
+        let mut seed = 0x1234_5678u32;
+        let mut next_byte = || -> u8 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+
+        let mut seq_lits: Vec<Vec<u8>> = Vec::new();
+        let mut seq_meta: Vec<(usize, usize)> = Vec::new(); // (dist, mlen)
+        let mut out_len = 0usize;
+
+        // Initial seed literals to cross MIN_DIS, then fill past MAX_DIS + 8000 bytes.
+        let initial: Vec<u8> = (0..128).map(|_| next_byte()).collect();
+        out_len += initial.len() + 32;
+        seq_lits.push(initial);
+        seq_meta.push((64, 32));
+
+        let lit_sizes = [0usize, 1, 2, 3, 4, 5, 6, 7, 15, 16, 17, 31, 32, 33, 262];
+        let mut idx = 0usize;
+        while out_len < MAX_DIS + 12_000 {
+            let ll = lit_sizes[idx % lit_sizes.len()];
+            let lits: Vec<u8> = (0..ll).map(|_| next_byte()).collect();
+            let avail = out_len + ll;
+            let dist = match idx % 4 {
+                0 => MIN_DIS,
+                1 => 64.min(avail),
+                2 => 4096.min(avail),
+                _ => MAX_DIS.min(avail),
+            };
+            let mlen = MIN_MATCH_LEN + (idx % (MAX_MATCH_LEN - MIN_MATCH_LEN + 1));
+            out_len = avail + mlen;
+            seq_lits.push(lits);
+            seq_meta.push((dist, mlen));
+            idx += 1;
+        }
+
+        // Add a final 4-byte match sequence to force execution into the guarded tail
+        // (starting at loop_limit - 4 > red = loop_limit - 8).
+        seq_lits.push(Vec::new());
+        seq_meta.push((MIN_DIS, MIN_MATCH_LEN));
+        out_len += MIN_MATCH_LEN;
+
+        let suffix: Vec<u8> = (0..32).map(|_| next_byte()).collect();
+        let total_n = out_len + suffix.len();
+        let seqs: Vec<(&[u8], usize, usize)> = seq_lits
+            .iter()
+            .zip(seq_meta.iter())
+            .map(|(l, &(d, m))| (l.as_slice(), d, m))
+            .collect();
+        let stream = build_light_stream(total_n, &seqs, &suffix);
+
+        // Exact-sized dst buffer (zero extra slack).
+        assert_fast_matches_scalar(&stream, total_n);
+
+        // Mutated / truncated differential fuzzing across header, prefix, main loop, and tail.
+        let mut fseed = 0xDEAD_BEEFu32;
+        let mut frnd = || -> usize {
+            fseed = fseed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (fseed >> 8) as usize
+        };
+        for trial in 0..400 {
+            let mut m = stream.clone();
+            if trial % 4 == 0 && !m.is_empty() {
+                let new_len = frnd() % m.len();
+                m.truncate(new_len);
+            }
+            if !m.is_empty() {
+                let flips = 1 + (frnd() % 3);
+                for _ in 0..flips {
+                    let pos = if trial % 2 == 0 {
+                        frnd() % m.len()
+                    } else {
+                        // Bias toward control stream in main loop & tail
+                        let cap = (m.len()).min(20_000);
+                        frnd() % cap
+                    };
+                    m[pos] = (frnd() & 0xff) as u8;
+                }
+            }
+            assert_fast_matches_scalar(&m, total_n);
+        }
+
+        // Also explicitly check worked ramp256 and boundary malformed cases against scalar.
+        let ramp = fixtures::worked_ramp256_l3_raw();
+        assert_fast_matches_scalar(&ramp, 256);
+        for bad_low5 in [0u8, 30, 31] {
+            let mut st = stream.clone();
+            // Corrupt a token well inside the fast main loop (around control byte 4000).
+            if st.len() > 4016 {
+                st[4016] = (st[4016] & 0xE0) | bad_low5;
+                assert_fast_matches_scalar(&st, total_n);
+            }
+        }
     }
 }
