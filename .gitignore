@@ -2,6 +2,9 @@
 # Rust / Cargo build outputs
 /target/
 
+# Isolated worker jj workspaces
+/.worktrees/
+
 # Beads / Dolt files (added by bd init)
 .dolt/
 *.db
