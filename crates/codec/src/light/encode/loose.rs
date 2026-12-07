@@ -168,27 +168,70 @@ pub(crate) fn lcp32_scalar(a: &[u8; 32], b: &[u8; 32]) -> usize {
 
 /// Kernel policy for the Level-3 match finder (dispatched once per stream).
 pub(crate) trait LooseKernel {
+    type Query: Copy;
+    fn load_query(&self, query: &[u8; 32]) -> Self::Query;
     fn row_mask(&self, row: &[u32; ROW_WID], key: u32, keep: u32) -> u16;
-    fn lcp32(&self, a: &[u8; 32], b: &[u8; 32]) -> usize;
+    fn lcp32(&self, query: Self::Query, cand: &[u8; 32]) -> usize;
 }
 
 pub(crate) struct ScalarKernel;
 
 impl LooseKernel for ScalarKernel {
+    type Query = [u8; 32];
+
+    #[inline(always)]
+    fn load_query(&self, query: &[u8; 32]) -> Self::Query {
+        *query
+    }
+
     #[inline(always)]
     fn row_mask(&self, row: &[u32; ROW_WID], key: u32, keep: u32) -> u16 {
         row_mask_scalar(row, key, keep)
     }
 
     #[inline(always)]
-    fn lcp32(&self, a: &[u8; 32], b: &[u8; 32]) -> usize {
-        lcp32_scalar(a, b)
+    fn lcp32(&self, query: Self::Query, cand: &[u8; 32]) -> usize {
+        lcp32_scalar(&query, cand)
+    }
+}
+
+#[cfg(feature = "simd")]
+struct SimdKernel<S: fearless_simd::Simd>(S);
+
+#[cfg(feature = "simd")]
+impl<S: fearless_simd::Simd> LooseKernel for SimdKernel<S> {
+    type Query = fearless_simd::u8x32<S>;
+
+    #[inline(always)]
+    fn load_query(&self, query: &[u8; 32]) -> Self::Query {
+        use fearless_simd::SimdBase;
+        fearless_simd::u8x32::from_slice(self.0, query)
+    }
+
+    #[inline(always)]
+    fn row_mask(&self, row: &[u32; ROW_WID], key: u32, keep: u32) -> u16 {
+        crate::simd::row_mask(self.0, row, key, keep)
+    }
+
+    #[inline(always)]
+    fn lcp32(&self, query: Self::Query, cand: &[u8; 32]) -> usize {
+        crate::simd::lcp32_loaded(self.0, query, cand)
     }
 }
 
 /// Encode `src` into `dst` at Level 3 (`light_loose`), reusing `scratch`.
 pub fn encode_l3(src: &[u8], dst: &mut [u8], scratch: &mut EncodeScratch) -> Result<usize, Error> {
-    encode_l3_scalar(src, dst, scratch)
+    #[cfg(feature = "simd")]
+    {
+        let level = fearless_simd::Level::new();
+        fearless_simd::dispatch!(level, simd => {
+            encode_l3_with(src, dst, scratch, SimdKernel(simd))
+        })
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        encode_l3_scalar(src, dst, scratch)
+    }
 }
 
 /// Pure scalar Level-3 encoder (semantic reference for scalar vs SIMD byte-identity tests).
@@ -226,6 +269,9 @@ pub(crate) fn encode_l3_with<K: LooseKernel>(
         row_bits += 1;
     }
     let (hashtab, hashtab_idx) = scratch.prepare(row_bits);
+    let bucket_mask = hashtab.len() - 1;
+    debug_assert_eq!(hashtab.len(), hashtab_idx.len());
+    debug_assert!(hashtab.len().is_power_of_two());
 
     let mut lit = 0usize;
     let mut pos = 0usize;
@@ -246,8 +292,8 @@ pub(crate) fn encode_l3_with<K: LooseKernel>(
                 for i in 0..BATCH {
                     let p = hpos + i;
                     let k = make_key(load_u64_le(src, p), row_bits);
-                    let bucket = k.bucket as usize;
-                    let slot = hashtab_idx[bucket] as usize;
+                    let bucket = (k.bucket as usize) & bucket_mask;
+                    let slot = (hashtab_idx[bucket] as usize) & (ROW_WID - 1);
                     hashtab[bucket].slot[slot] = ((p as u32) << POS_SHIFT) | k.tags;
                     hashtab_idx[bucket] = ((slot + 1) & (ROW_WID - 1)) as u8;
                 }
@@ -262,7 +308,8 @@ pub(crate) fn encode_l3_with<K: LooseKernel>(
                 if rep_dis != 0 {
                     let query: &[u8; 32] = src[pos..pos + 32].try_into().unwrap();
                     let prev: &[u8; 32] = src[pos - rep_dis..pos - rep_dis + 32].try_into().unwrap();
-                    if kernel.lcp32(query, prev) == MAX_MATCH_LEN {
+                    let qv = kernel.load_query(query);
+                    if kernel.lcp32(qv, prev) == MAX_MATCH_LEN {
                         lst = pos - rep_dis;
                         match_len = MAX_MATCH_LEN;
                         rep_hit = true;
@@ -276,7 +323,8 @@ pub(crate) fn encode_l3_with<K: LooseKernel>(
 
                     let mask4 = kernel.row_mask(slots, base | k.tags | 0xFF, KEEP4);
                     if mask4 != 0 {
-                        let query: &[u8; 32] = src[pos..pos + 32].try_into().unwrap();
+                        let query_arr: &[u8; 32] = src[pos..pos + 32].try_into().unwrap();
+                        let query = kernel.load_query(query_arr);
                         let mask7 = kernel.row_mask(slots, base | k.tags, KEEP7);
 
                         compare_candidates(
@@ -400,7 +448,7 @@ fn compare_candidates<K: LooseKernel>(
     kernel: &K,
     src: &[u8],
     pos: usize,
-    query: &[u8; 32],
+    query: K::Query,
     slots: &[u32; ROW_WID],
     mut mask: u16,
     mut tries: u32,
@@ -544,6 +592,28 @@ mod tests {
             let mut c = a;
             c[diff_at] ^= 0x80;
             assert_eq!(lcp32_scalar(&a, &c), diff_at);
+        }
+    }
+
+    #[cfg(feature = "simd")]
+    #[test]
+    fn simd_and_scalar_l3_are_byte_identical_on_all_standard_fixtures() {
+        let mut s_scalar = EncodeScratch::new();
+        let mut s_simd = EncodeScratch::new();
+        for spec in fixtures::STANDARD_FIXTURES {
+            let plain = fixtures::generate_named(spec.name).unwrap();
+            let bound = compress_bound(plain.len() as u64, Level::L3).unwrap() as usize;
+            let mut out_scalar = vec![0u8; bound];
+            let mut out_simd = vec![0u8; bound];
+            let n_scalar = encode_l3_scalar(&plain, &mut out_scalar, &mut s_scalar).unwrap();
+            let n_simd = encode_l3(&plain, &mut out_simd, &mut s_simd).unwrap();
+            assert_eq!(n_scalar, n_simd, "length mismatch on {}", spec.name);
+            assert_eq!(
+                &out_scalar[..n_scalar],
+                &out_simd[..n_simd],
+                "byte divergence between scalar and simd on {}",
+                spec.name
+            );
         }
     }
 }

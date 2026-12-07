@@ -35,7 +35,7 @@ enum Task {
         #[arg(long)]
         allow_unpinned: bool,
     },
-    /// Verify Rust CLI decodes all frozen upstream streams and edge sizes byte-for-byte.
+    /// Verify bidirectional C++ <-> Rust cross-decode on frozen streams and edge sizes.
     Interop {
         /// Path to upstream misa77 C++ checkout.
         #[arg(long)]
@@ -43,6 +43,12 @@ enum Task {
         /// Comma-separated levels to cross-check (default: 1,2,3,4,5).
         #[arg(long, default_value = "1,2,3,4,5")]
         levels: String,
+        /// Cross-check Rust encode -> C++ decode (ASM=ON & ASM=OFF) for supported levels (default: true).
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true")]
+        rust_encode: bool,
+        /// Build Rust CLI with --features simd.
+        #[arg(long)]
+        simd: bool,
         #[arg(long)]
         allow_unpinned: bool,
     },
@@ -221,10 +227,20 @@ fn main() -> Result<()> {
         Task::Interop {
             ref_dir,
             levels,
+            rust_encode,
+            simd,
             allow_unpinned,
         } => {
             let levels = parse_levels(&levels)?;
-            oracle::run_interop(&sh, &target, ref_dir.as_deref(), &levels, allow_unpinned)
+            oracle::run_interop(
+                &sh,
+                &target,
+                ref_dir.as_deref(),
+                &levels,
+                rust_encode,
+                simd,
+                allow_unpinned,
+            )
         }
         Task::Bench {
             simd,

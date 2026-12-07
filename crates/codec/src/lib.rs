@@ -38,6 +38,8 @@ pub mod heavy;
 #[cfg(feature = "std")]
 pub mod io;
 pub mod light;
+#[cfg(feature = "simd")]
+pub mod simd;
 pub mod wire;
 
 #[cfg(feature = "alloc")]

@@ -521,14 +521,57 @@ pub(crate) fn run_interop(
     target: &Path,
     ref_override: Option<&Path>,
     levels: &[u8],
+    rust_encode: bool,
+    simd: bool,
     allow_unpinned: bool,
 ) -> Result<()> {
     let root = ensure_oracle(sh, target, ref_override, levels, allow_unpinned)?;
-    let rust_cli = build_rust_cli(sh, target, "release", &[])?;
+    let feats: &[&str] = if simd { &["simd"] } else { &[] };
+    let rust_cli = build_rust_cli(sh, target, "release", feats)?;
     let misa_on = root.join("build-asm-on/misa");
+    let misa_off = root.join("build-asm-off/misa");
 
     let tmp = tempfile::tempdir_in(target)?;
-    let mut checked = 0usize;
+    let mut cpp_to_rust = 0usize;
+    let mut rust_to_cpp_on = 0usize;
+    let mut rust_to_cpp_off = 0usize;
+
+    let verify_rust_encode_l3 = |label: &str,
+                                 plain_path: &Path,
+                                 expected: &[u8],
+                                 on_cnt: &mut usize,
+                                 off_cnt: &mut usize|
+     -> Result<()> {
+        let rs_cont = tmp.path().join(format!("rs_{label}.l3.misa77"));
+        let on_out = tmp.path().join(format!("rs_{label}.l3.asm_on.out"));
+        let off_out = tmp.path().join(format!("rs_{label}.l3.asm_off.out"));
+
+        cmd!(sh, "{rust_cli} compress -l 3 -f {plain_path} -o {rs_cont}")
+            .quiet()
+            .run()
+            .with_context(|| format!("Rust CLI failed compressing {label} L3"))?;
+
+        cmd!(sh, "{misa_on} decompress -f {rs_cont} -o {on_out}")
+            .quiet()
+            .run()
+            .with_context(|| format!("C++ ASM=ON failed decoding Rust {label} L3"))?;
+        ensure!(
+            fs::read(&on_out)? == expected,
+            "byte mismatch: C++ ASM=ON decoded Rust {label} L3"
+        );
+        *on_cnt += 1;
+
+        cmd!(sh, "{misa_off} decompress -f {rs_cont} -o {off_out}")
+            .quiet()
+            .run()
+            .with_context(|| format!("C++ ASM=OFF failed decoding Rust {label} L3"))?;
+        ensure!(
+            fs::read(&off_out)? == expected,
+            "byte mismatch: C++ ASM=OFF decoded Rust {label} L3"
+        );
+        *off_cnt += 1;
+        Ok(())
+    };
 
     for spec in fixtures::STANDARD_FIXTURES {
         let plain_path = root.join("plain").join(format!("{}.bin", spec.name));
@@ -548,7 +591,16 @@ pub(crate) fn run_interop(
                 "byte mismatch decoding {} L{level}",
                 spec.name
             );
-            checked += 1;
+            cpp_to_rust += 1;
+        }
+        if rust_encode && levels.contains(&3) {
+            verify_rust_encode_l3(
+                spec.name,
+                &plain_path,
+                &expected,
+                &mut rust_to_cpp_on,
+                &mut rust_to_cpp_off,
+            )?;
         }
     }
 
@@ -572,11 +624,27 @@ pub(crate) fn run_interop(
                 .with_context(|| format!("Rust failed decoding edge size {sz} L{level}"))?;
             let actual = fs::read(&out_path)?;
             ensure!(actual == plain, "byte mismatch on edge size {sz} L{level}");
-            checked += 1;
+            cpp_to_rust += 1;
+        }
+        if rust_encode && levels.contains(&3) {
+            let label = format!("edge_{sz}");
+            verify_rust_encode_l3(
+                &label,
+                &plain_path,
+                &plain,
+                &mut rust_to_cpp_on,
+                &mut rust_to_cpp_off,
+            )?;
         }
     }
 
-    println!("Interop PASS: {checked} C++ -> Rust decode checks matched byte-for-byte.");
+    if rust_to_cpp_on > 0 || rust_to_cpp_off > 0 {
+        println!(
+            "Interop PASS: {cpp_to_rust} C++ -> Rust, {rust_to_cpp_on} Rust -> C++ (ASM=ON), {rust_to_cpp_off} Rust -> C++ (ASM=OFF) checks matched byte-for-byte."
+        );
+    } else {
+        println!("Interop PASS: {cpp_to_rust} C++ -> Rust decode checks matched byte-for-byte.");
+    }
     Ok(())
 }
 

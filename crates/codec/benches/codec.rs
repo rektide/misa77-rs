@@ -18,7 +18,10 @@ use std::{
 };
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use misa77::{DecodeConfig, Decoder, Header, decode_into, decode_vec};
+use misa77::{
+    DecodeConfig, Decoder, EncodeConfig, Encoder, Header, Level, compress_bound, decode_into,
+    decode_vec, encode_vec,
+};
 
 #[allow(dead_code)]
 #[path = "../src/fixtures.rs"]
@@ -64,6 +67,55 @@ fn bench_decode_pair(c: &mut Criterion, id: &str, raw: &[u8], expected: &[u8]) {
     group.bench_function(&oneshot_id, |b| {
         b.iter(|| {
             let out = decode_vec(black_box(raw), DecodeConfig::default()).expect("decode failed");
+            black_box(out);
+        });
+    });
+
+    group.finish();
+}
+
+fn bench_encode_l3(c: &mut Criterion, name: &str, plain: &[u8]) {
+    let cfg = EncodeConfig { level: Level::L3 };
+    let bound = compress_bound(plain.len() as u64, Level::L3).expect("valid bound") as usize;
+    let mut dst = vec![0u8; bound];
+    let mut encoder = Encoder::new(cfg);
+
+    // Verify exact roundtrip before entering timed loops.
+    let written = encoder
+        .encode_into(plain, &mut dst)
+        .expect("benchmark encode must succeed");
+    assert!(written <= bound);
+    let mut decoded = vec![0xA5u8; plain.len()];
+    let dec_n = decode_into(&dst[..written], &mut decoded).expect("encoded stream must decode");
+    assert_eq!(dec_n, plain.len());
+    assert_eq!(decoded, plain, "roundtrip mismatch for {name}");
+
+    let id = format!("rust/{name}/l3/encode");
+    let pct = if plain.is_empty() {
+        0.0
+    } else {
+        100.0 * (written as f64) / (plain.len() as f64)
+    };
+    eprintln!("{id}: {} B -> {written} B ({pct:.2}%)", plain.len());
+
+    let mut group = c.benchmark_group("encode");
+    if !plain.is_empty() {
+        group.throughput(Throughput::Bytes(plain.len() as u64));
+    }
+
+    group.bench_function(&id, |b| {
+        b.iter(|| {
+            let n = encoder
+                .encode_into(black_box(plain), black_box(&mut dst))
+                .expect("encode failed");
+            black_box(n);
+        });
+    });
+
+    let oneshot_id = format!("oneshot/{id}");
+    group.bench_function(&oneshot_id, |b| {
+        b.iter(|| {
+            let out = encode_vec(black_box(plain), cfg).expect("encode failed");
             black_box(out);
         });
     });
@@ -228,6 +280,14 @@ fn bench_codec(c: &mut Criterion) {
                 let id = format!("upstream/{}/l{level}/decode", spec.name);
                 bench_decode_pair(c, &id, &raw, &plain);
             }
+        }
+    }
+
+    // Level-3 Rust encode benchmarks for all standard fixtures (standalone, no oracle required).
+    if levels_filter.contains(&3) {
+        for spec in fixtures::STANDARD_FIXTURES {
+            let plain = fixtures::generate_named(spec.name).unwrap();
+            bench_encode_l3(c, spec.name, &plain);
         }
     }
 
