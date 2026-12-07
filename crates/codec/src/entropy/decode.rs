@@ -4,13 +4,13 @@ use alloc::{boxed::Box, vec::Vec};
 use core::ops::Range;
 
 use crate::{
-    codebook::{ENTROPY_CODEBOOK, EntropyKind},
+    codebook::{ENTROPY_CODEBOOK, ENTROPY_FIRST_NEW, ENTROPY_TABLES, EntropyKind},
     copy::copy_match_non_overlapping,
     entropy::{
         BLOCK_HEADER_SIZE, BLOCK_SIZE, CELL_SIZE, CODED_SIZE_BYTES, DEC_LITERAL_COPY, INITIAL_DIS,
-        MAX_STRIDE, MIN_NEW_TOK_MATCH_LEN, MODE_DELTA, MODE_STORED, MODE_SUB, MODE_SUB_DELTA,
-        PREFIX_SIZE, RAW_SIZE, S_CMD, S_F1, S_F2, S_LIT, S_O1, S_O2H, S_O2L, S_O3H, S_O3L, S_O3M,
-        STREAM_CNT, SUFFIX_SIZE,
+        MAX_LIT, MAX_MATCH_LEN, MAX_STRIDE, MIN_NEW_TOK_MATCH_LEN, MODE_DELTA, MODE_STORED,
+        MODE_SUB, MODE_SUB_DELTA, PREFIX_SIZE, RAW_SIZE, S_CMD, S_F1, S_F2, S_LIT, S_O1, S_O2H,
+        S_O2L, S_O3H, S_O3L, S_O3M, STREAM_CNT, SUFFIX_SIZE,
         huffman::{self, DecodeTable},
         offset::{count_new_commands, flags_ok, merge_offsets_scalar},
         transform::{delta_restore_block_scalar, sub_copy_scalar},
@@ -21,6 +21,7 @@ use crate::{
 
 const STREAM_PAD: usize = 16;
 const OFF_PAD: usize = 16;
+const MAX_CMD_OUT: usize = MAX_LIT + MAX_MATCH_LEN;
 
 /// Reusable working memory for Entropy decoding.
 ///
@@ -336,6 +337,95 @@ pub fn run_commands_scalar(
     Ok(())
 }
 
+/// Fast batched fixed-width command execution kernel for one coded block.
+///
+/// Uses unconditional 16-byte literal/SUB copies and 32-byte non-overlapping match
+/// copies (safe because `out_end <= dst.len() - SUFFIX_SIZE`, `SUFFIX_SIZE = 48 > 47`,
+/// `lits_padded.len() >= (out_end - out_start) + 16`, and `offsets_padded.len() >= off_cnt + 1`).
+/// When `CHECK_DIST` is `false`, all block distances were pre-verified `<= out_start`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_commands_fast<const SUB: bool, const CHECK_DIST: bool>(
+    cmds: &[u8],
+    lits_padded: &[u8],
+    lit_cnt: usize,
+    offsets_padded: &[u32],
+    dst: &mut [u8],
+    out_start: usize,
+    out_end: usize,
+    repeat: &mut usize,
+) -> Result<(), Error> {
+    debug_assert!(out_end + SUFFIX_SIZE <= dst.len());
+    debug_assert!(lits_padded.len() >= (out_end - out_start) + DEC_LITERAL_COPY);
+    debug_assert!(*repeat <= out_start);
+
+    let pack = &ENTROPY_TABLES.pack;
+    let mut cp = 0usize;
+    let cp_end = cmds.len();
+    let mut lp = 0usize;
+    let mut op = 0usize;
+    let mut out = out_start;
+    let mut r = *repeat;
+
+    while cp < cp_end {
+        if out >= out_end {
+            return Err(Error::Corrupt(CorruptKind::OutputSizeMismatch));
+        }
+        // Every command in this batch starts at `<= out_end` and writes `< out_end + 48 <= dst.len()`,
+        // while consuming literals starting at `lp <= out - out_start <= len` (so `lp + 16 <= lits_padded.len()`).
+        let batch = (cp_end - cp).min((out_end - out) / MAX_CMD_OUT + 1);
+        let batch_end = cp + batch;
+
+        for &cmd_byte in &cmds[cp..batch_end] {
+            let c = cmd_byte as usize;
+            let lit_len = pack[2 * c] as usize;
+            let total = pack[2 * c + 1] as usize;
+
+            if SUB {
+                let a: [u8; 16] = lits_padded[lp..lp + 16].try_into().unwrap();
+                let b: [u8; 16] = dst[out - r..out - r + 16].try_into().unwrap();
+                let mut sum = [0u8; 16];
+                for i in 0..16 {
+                    sum[i] = a[i].wrapping_add(b[i]);
+                }
+                dst[out..out + 16].copy_from_slice(&sum);
+            } else {
+                let a: [u8; 16] = lits_padded[lp..lp + 16].try_into().unwrap();
+                dst[out..out + 16].copy_from_slice(&a);
+            }
+            lp += lit_len;
+
+            // Branchless update of repeat distance and offset cursor.
+            let is_new = c >= ENTROPY_FIRST_NEW;
+            let next_d = offsets_padded[op] as usize;
+            if is_new {
+                r = next_d;
+            }
+            op += usize::from(is_new);
+
+            let match_pos = out + lit_len;
+            if CHECK_DIST && r > match_pos {
+                return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+            }
+            let msrc = match_pos - r;
+            let mbytes: [u8; 32] = dst[msrc..msrc + 32].try_into().unwrap();
+            dst[match_pos..match_pos + 32].copy_from_slice(&mbytes);
+            out += total;
+        }
+        cp = batch_end;
+    }
+
+    if out != out_end {
+        return Err(Error::Corrupt(CorruptKind::OutputSizeMismatch));
+    }
+    if lp != lit_cnt {
+        return Err(Error::Corrupt(CorruptKind::UnusedBlockBytes));
+    }
+
+    *repeat = r;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_coded_block<const FAST: bool>(
     src: &[u8],
@@ -475,7 +565,7 @@ fn decode_coded_block<const FAST: bool>(
     }
 
     // Validate flags and merge offsets into `scratch.offsets[..off_cnt]`.
-    {
+    let max_dist = {
         crate::zone!("entropy.decode.offset_merge");
         let q_cmd = locs[S_CMD].as_slice(src, scratch);
         let q_f1 = locs[S_F1].as_slice(src, scratch);
@@ -498,7 +588,7 @@ fn decode_coded_block<const FAST: bool>(
                 StreamLoc::ScratchPlane(s, e) => &scratch.planes[s..e],
             }
         };
-        let _max_dist = merge_offsets_scalar(
+        let md = merge_offsets_scalar(
             slice_of(locs[S_O1]),
             slice_of(locs[S_O2L]),
             slice_of(locs[S_O2H]),
@@ -509,23 +599,86 @@ fn decode_coded_block<const FAST: bool>(
             slice_of(locs[S_F2]),
             &mut scratch.offsets[..off_cnt],
         );
-    }
+        scratch.offsets[off_cnt] = INITIAL_DIS as u32;
+        md
+    };
 
     {
         crate::zone!("entropy.decode.commands");
-        let q_cmd = locs[S_CMD].as_slice(src, scratch);
-        let q_lit = locs[S_LIT].as_slice(src, scratch);
         let is_sub = (mode & MODE_SUB) != 0;
-        run_commands_scalar(
-            q_cmd,
-            q_lit,
-            &scratch.offsets[..off_cnt],
-            dst,
-            bs,
-            be,
-            is_sub,
-            repeat,
-        )?;
+        if FAST {
+            // Ensure at least `len + DEC_LITERAL_COPY` readable bytes at the literal slice.
+            let lit_need = len + DEC_LITERAL_COPY;
+            if let StreamLoc::Src(s, e) = locs[S_LIT]
+                && src.len() - s < lit_need
+            {
+                scratch.lit[..lit_cnt].copy_from_slice(&src[s..e]);
+                locs[S_LIT] = StreamLoc::ScratchLit(lit_cnt);
+            }
+            let q_cmd = locs[S_CMD].as_slice(src, scratch);
+            let lits_padded: &[u8] = match locs[S_LIT] {
+                StreamLoc::Src(s, _) => &src[s..s + lit_need],
+                StreamLoc::ScratchLit(_) => &scratch.lit[..lit_need],
+                _ => unreachable!(),
+            };
+            let offsets_padded = &scratch.offsets[..off_cnt + 1];
+            let check_dist = (max_dist as usize) > bs;
+            match (is_sub, check_dist) {
+                (false, false) => run_commands_fast::<false, false>(
+                    q_cmd,
+                    lits_padded,
+                    lit_cnt,
+                    offsets_padded,
+                    dst,
+                    bs,
+                    be,
+                    repeat,
+                )?,
+                (false, true) => run_commands_fast::<false, true>(
+                    q_cmd,
+                    lits_padded,
+                    lit_cnt,
+                    offsets_padded,
+                    dst,
+                    bs,
+                    be,
+                    repeat,
+                )?,
+                (true, false) => run_commands_fast::<true, false>(
+                    q_cmd,
+                    lits_padded,
+                    lit_cnt,
+                    offsets_padded,
+                    dst,
+                    bs,
+                    be,
+                    repeat,
+                )?,
+                (true, true) => run_commands_fast::<true, true>(
+                    q_cmd,
+                    lits_padded,
+                    lit_cnt,
+                    offsets_padded,
+                    dst,
+                    bs,
+                    be,
+                    repeat,
+                )?,
+            }
+        } else {
+            let q_cmd = locs[S_CMD].as_slice(src, scratch);
+            let q_lit = locs[S_LIT].as_slice(src, scratch);
+            run_commands_scalar(
+                q_cmd,
+                q_lit,
+                &scratch.offsets[..off_cnt],
+                dst,
+                bs,
+                be,
+                is_sub,
+                repeat,
+            )?;
+        }
     }
 
     if (mode & MODE_DELTA) != 0 {
@@ -1314,6 +1467,38 @@ mod tests {
                 assert_eq!(w, n);
                 assert_eq!(dst, dst_s, "trial {trial} decoded bytes mismatch");
             }
+        }
+    }
+
+    #[test]
+    fn run_commands_fast_matches_scalar_across_batch_and_sub_boundaries() {
+        // Exercise exact MAX_CMD_OUT=47 batch boundaries (n >= 129 => body_len >= 49:
+        // 49, 93, 94, 95, 140, 141, 142, 256), lit_cnt == 0, and both SUB=false and SUB=true.
+        for mode in [MODE_VANILLA, MODE_SUB] {
+            for &body_len in &[49usize, 93, 94, 95, 140, 141, 142, 256] {
+                let n = PREFIX_SIZE + body_len + SUFFIX_SIZE;
+                let mut b = EntropyBuilder::new(n, (body_len as u32) ^ (u32::from(mode) * 97));
+                b.begin(mode, 0, Vec::new());
+                // Emit a mix of R(0,32) and N(0,3) / R(15,0) right up to body_len.
+                if body_len >= 47 {
+                    assert!(b.tok(EntropyKind::N, 15, 3, 32));
+                }
+                while b.out.len() + 32 <= b.open_end() {
+                    assert!(b.tok(EntropyKind::R, 0, 32, 0));
+                }
+                b.pad();
+                b.end();
+                verify_handbuilt(&mut b, "cmd-batch-boundary");
+            }
+            // All-matches block (lit_cnt == 0) exercising literal slack with zero literals.
+            let n = PREFIX_SIZE + 128 + SUFFIX_SIZE;
+            let mut b = EntropyBuilder::new(n, 555 + u32::from(mode));
+            b.begin(mode, 0, Vec::new());
+            for _ in 0..4 {
+                assert!(b.tok(EntropyKind::R, 0, 32, 0));
+            }
+            b.end();
+            verify_handbuilt(&mut b, "cmd-zero-lits");
         }
     }
 }
