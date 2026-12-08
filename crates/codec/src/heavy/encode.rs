@@ -348,177 +348,272 @@ fn mismatch48(a: &[u8; 48], b: &[u8; 48]) -> u64 {
     crate::light::encode::mismatch48_scalar(a, b)
 }
 
-/// 3-level 64-way hierarchical bitset tracking which suffix-array ranks are
-/// currently inside a window's active distance range `[p - reach, p - MIN_DIS]`.
-#[derive(Debug, Default)]
-pub(crate) struct LiveSet {
-    l0: Vec<u64>,
-    l1: Vec<u64>,
-    l2: Vec<u64>,
+/// Maximum `l2` words in [`MultiLiveSet`]: covers up to `8 * 64^3 = 2 MiB = SEGMENT_SIZE + FAR_WINDOW`.
+const MAX_L2_WORDS: usize = 8;
+
+/// Sentinel for "no live rank neighbor".
+const NONE_RANK: usize = usize::MAX;
+
+/// Interleaved 3-window 3-level 64-way hierarchical bitset tracking which suffix-array ranks
+/// are currently inside each window's active distance range `[p - reach, p - MIN_DIS]`.
+///
+/// Interleaving `l0` and `l1` across `[F, N, S]` places all three windows for any given rank
+/// word into the same cache line, cutting `set` and `prev`/`next` L2/L3 cache misses up to 3x.
+#[derive(Debug)]
+pub(crate) struct MultiLiveSet {
+    l0: Vec<[u64; WINDOW_CNT]>,
+    l1: Vec<[u64; WINDOW_CNT]>,
+    l2: [[u64; MAX_L2_WORDS]; WINDOW_CNT],
+    l2_len: usize,
 }
 
-impl LiveSet {
+impl Default for MultiLiveSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Shared rank coordinates and preloaded cache-line rows for probing all active windows at `r`.
+#[derive(Copy, Clone)]
+struct LiveProbe {
+    w: usize,
+    w1: usize,
+    w2: usize,
+    pm0: u64,
+    nm0: u64,
+    pm1: u64,
+    nm1: u64,
+    pm2: u64,
+    nm2: u64,
+    row0: [u64; WINDOW_CNT],
+    row1: [u64; WINDOW_CNT],
+}
+
+impl LiveProbe {
+    #[inline(always)]
+    fn at(live: &MultiLiveSet, r: usize) -> Self {
+        let w = r >> 6;
+        let w1 = w >> 6;
+        let w2 = w1 >> 6;
+        Self {
+            w,
+            w1,
+            w2,
+            pm0: (1u64 << (r & 63)) - 1,
+            nm0: (!1u64) << (r & 63),
+            pm1: (1u64 << (w & 63)) - 1,
+            nm1: (!1u64) << (w & 63),
+            pm2: (1u64 << (w1 & 63)) - 1,
+            nm2: (!1u64) << (w1 & 63),
+            row0: live.l0[w],
+            row1: live.l1[w1],
+        }
+    }
+}
+
+impl MultiLiveSet {
     pub(crate) const fn new() -> Self {
         Self {
             l0: Vec::new(),
             l1: Vec::new(),
-            l2: Vec::new(),
+            l2: [[0; MAX_L2_WORDS]; WINDOW_CNT],
+            l2_len: 0,
         }
     }
 
-    /// Rebuild bitset so rank `r` is live iff `lo <= sa[r] <= hi`.
-    pub(crate) fn build(&mut self, sa: &[i32], m: usize, lo: i64, hi: i64) {
+    /// Rebuild all active windows so rank `r` is live in window `k` iff `lo[k] <= sa[r] <= hi`.
+    pub(crate) fn build(
+        &mut self,
+        sa: &[i32],
+        m: usize,
+        ss: usize,
+        seg0: usize,
+        has_window: [bool; WINDOW_CNT],
+    ) {
         let l0_len = m.div_ceil(64);
         let l1_len = l0_len.div_ceil(64);
         let l2_len = l1_len.div_ceil(64);
+        assert!(
+            l2_len <= MAX_L2_WORDS,
+            "segment size exceeds MultiLiveSet capacity"
+        );
 
         self.l0.clear();
-        self.l0.resize(l0_len, 0);
+        self.l0.resize(l0_len, [0; WINDOW_CNT]);
         self.l1.clear();
-        self.l1.resize(l1_len, 0);
-        self.l2.clear();
-        self.l2.resize(l2_len, 0);
+        self.l1.resize(l1_len, [0; WINDOW_CNT]);
+        self.l2 = [[0; MAX_L2_WORDS]; WINDOW_CNT];
+        self.l2_len = l2_len;
 
-        if hi < lo || m == 0 {
+        let hi = (ss as i64) - (MIN_DIS as i64) - (seg0 as i64);
+        if hi < 0 || m == 0 {
             return;
         }
 
-        for (w, word) in self.l0.iter_mut().enumerate() {
+        let lo_f = (ss as i64) - (window_reach(0) as i64) - (seg0 as i64);
+        let lo_n = (ss as i64) - (window_reach(1) as i64) - (seg0 as i64);
+        let lo_s = (ss as i64) - (window_reach(2) as i64) - (seg0 as i64);
+        let has_f = has_window[0];
+        let has_n = has_window[1];
+        let has_s = has_window[2];
+
+        for (w, row) in self.l0.iter_mut().enumerate() {
             let base = w << 6;
             let top = 64.min(m - base);
-            let mut bits = 0u64;
+            let mut bf = 0u64;
+            let mut bn = 0u64;
+            let mut bs = 0u64;
             for j in 0..top {
                 let s = i64::from(sa[base + j]);
-                if s >= lo && s <= hi {
-                    bits |= 1u64 << j;
+                if s <= hi {
+                    let bit = 1u64 << j;
+                    if has_f && s >= lo_f {
+                        bf |= bit;
+                    }
+                    if has_n && s >= lo_n {
+                        bn |= bit;
+                    }
+                    if has_s && s >= lo_s {
+                        bs |= bit;
+                    }
                 }
             }
-            *word = bits;
+            *row = [bf, bn, bs];
         }
-        for w in 0..l0_len {
-            if self.l0[w] != 0 {
-                self.l1[w >> 6] |= 1u64 << (w & 63);
+        for (w, row) in self.l0.iter().enumerate() {
+            let w1 = w >> 6;
+            let bit = 1u64 << (w & 63);
+            if row[0] != 0 {
+                self.l1[w1][0] |= bit;
+            }
+            if row[1] != 0 {
+                self.l1[w1][1] |= bit;
+            }
+            if row[2] != 0 {
+                self.l1[w1][2] |= bit;
             }
         }
-        for w in 0..l1_len {
-            if self.l1[w] != 0 {
-                self.l2[w >> 6] |= 1u64 << (w & 63);
+        for (w, row) in self.l1.iter().enumerate() {
+            let w2 = (w >> 6) & (MAX_L2_WORDS - 1);
+            let bit = 1u64 << (w & 63);
+            if row[0] != 0 {
+                self.l2[0][w2] |= bit;
+            }
+            if row[1] != 0 {
+                self.l2[1][w2] |= bit;
+            }
+            if row[2] != 0 {
+                self.l2[2][w2] |= bit;
             }
         }
     }
 
+    /// Insert rank `i` into all active windows in a single cache-line touch per level.
     #[inline(always)]
-    pub(crate) fn set(&mut self, i: usize) {
-        self.l0[i >> 6] |= 1u64 << (i & 63);
-        self.l1[i >> 12] |= 1u64 << ((i >> 6) & 63);
-        self.l2[i >> 18] |= 1u64 << ((i >> 12) & 63);
+    pub(crate) fn set_all<const HAS_F: bool>(&mut self, i: usize) {
+        let w0 = i >> 6;
+        let b0 = 1u64 << (i & 63);
+        let w1 = i >> 12;
+        let b1 = 1u64 << ((i >> 6) & 63);
+        let w2 = (i >> 18) & (MAX_L2_WORDS - 1);
+        let b2 = 1u64 << ((i >> 12) & 63);
+
+        let r0 = &mut self.l0[w0];
+        let r1 = &mut self.l1[w1];
+        if HAS_F {
+            r0[0] |= b0;
+            r1[0] |= b1;
+            self.l2[0][w2] |= b2;
+        }
+        r0[1] |= b0;
+        r0[2] |= b0;
+        r1[1] |= b1;
+        r1[2] |= b1;
+        self.l2[1][w2] |= b2;
+        self.l2[2][w2] |= b2;
     }
 
     #[inline(always)]
-    pub(crate) fn clear(&mut self, i: usize) {
-        self.l0[i >> 6] &= !(1u64 << (i & 63));
-        if self.l0[i >> 6] == 0 {
-            self.l1[i >> 12] &= !(1u64 << ((i >> 6) & 63));
-            if self.l1[i >> 12] == 0 {
-                self.l2[i >> 18] &= !(1u64 << ((i >> 12) & 63));
+    pub(crate) fn clear<const K: usize>(&mut self, i: usize) {
+        let w0 = i >> 6;
+        let v0 = self.l0[w0][K] & !(1u64 << (i & 63));
+        self.l0[w0][K] = v0;
+        if v0 == 0 {
+            let w1 = i >> 12;
+            let v1 = self.l1[w1][K] & !(1u64 << ((i >> 6) & 63));
+            self.l1[w1][K] = v1;
+            if v1 == 0 {
+                self.l2[K][(i >> 18) & (MAX_L2_WORDS - 1)] &= !(1u64 << ((i >> 12) & 63));
             }
         }
     }
 
-    /// Largest live rank `< i`, or `None`.
+    /// Largest live rank `< r` in window `K`, or [`NONE_RANK`], reusing preloaded `probe`.
     #[inline(always)]
-    pub(crate) fn prev(&self, i: usize) -> Option<usize> {
-        let w = i >> 6;
-        let mask = if (i & 63) != 0 {
-            (1u64 << (i & 63)) - 1
-        } else {
-            0
-        };
-        let v = self.l0[w] & mask;
+    fn prev_k<const K: usize>(&self, probe: &LiveProbe) -> usize {
+        let v = probe.row0[K] & probe.pm0;
         if v != 0 {
-            return Some((w << 6) + 63 - (v.leading_zeros() as usize));
+            return (probe.w << 6) + 63 - (v.leading_zeros() as usize);
         }
 
-        let w1 = w >> 6;
-        let m1 = if (w & 63) != 0 {
-            (1u64 << (w & 63)) - 1
-        } else {
-            0
-        };
-        let v1 = self.l1[w1] & m1;
+        let v1 = probe.row1[K] & probe.pm1;
         if v1 != 0 {
-            let w0 = (w1 << 6) + 63 - (v1.leading_zeros() as usize);
-            return Some((w0 << 6) + 63 - (self.l0[w0].leading_zeros() as usize));
+            let w0 = (probe.w1 << 6) + 63 - (v1.leading_zeros() as usize);
+            return (w0 << 6) + 63 - (self.l0[w0][K].leading_zeros() as usize);
         }
 
-        let w2 = w1 >> 6;
-        let m2 = if (w1 & 63) != 0 {
-            (1u64 << (w1 & 63)) - 1
-        } else {
-            0
-        };
-        for t in (0..=w2).rev() {
-            let v2 = self.l2[t] & if t == w2 { m2 } else { u64::MAX };
-            if v2 == 0 {
-                continue;
+        let l2 = &self.l2[K];
+        let mut t = probe.w2;
+        loop {
+            let v2 = l2[t & (MAX_L2_WORDS - 1)] & if t == probe.w2 { probe.pm2 } else { u64::MAX };
+            if v2 != 0 {
+                let a = (t << 6) + 63 - (v2.leading_zeros() as usize);
+                let b = (a << 6) + 63 - (self.l1[a][K].leading_zeros() as usize);
+                return (b << 6) + 63 - (self.l0[b][K].leading_zeros() as usize);
             }
-            let a = (t << 6) + 63 - (v2.leading_zeros() as usize);
-            let b = (a << 6) + 63 - (self.l1[a].leading_zeros() as usize);
-            return Some((b << 6) + 63 - (self.l0[b].leading_zeros() as usize));
+            if t == 0 {
+                break;
+            }
+            t -= 1;
         }
-        None
+        NONE_RANK
     }
 
-    /// Smallest live rank `> i`, or `None`.
+    /// Smallest live rank `> r` in window `K`, or [`NONE_RANK`], reusing preloaded `probe`.
     #[inline(always)]
-    pub(crate) fn next(&self, i: usize) -> Option<usize> {
-        let w = i >> 6;
-        let mask = if (i & 63) == 63 {
-            0
-        } else {
-            !((2u64 << (i & 63)) - 1)
-        };
-        let v = self.l0[w] & mask;
+    fn next_k<const K: usize>(&self, probe: &LiveProbe) -> usize {
+        let v = probe.row0[K] & probe.nm0;
         if v != 0 {
-            return Some((w << 6) + (v.trailing_zeros() as usize));
+            return (probe.w << 6) + (v.trailing_zeros() as usize);
         }
 
-        let w1 = w >> 6;
-        let m1 = if (w & 63) == 63 {
-            0
-        } else {
-            !((2u64 << (w & 63)) - 1)
-        };
-        let v1 = self.l1[w1] & m1;
+        let v1 = probe.row1[K] & probe.nm1;
         if v1 != 0 {
-            let w0 = (w1 << 6) + (v1.trailing_zeros() as usize);
-            return Some((w0 << 6) + (self.l0[w0].trailing_zeros() as usize));
+            let w0 = (probe.w1 << 6) + (v1.trailing_zeros() as usize);
+            return (w0 << 6) + (self.l0[w0][K].trailing_zeros() as usize);
         }
 
-        let w2 = w1 >> 6;
-        let m2 = if (w1 & 63) == 63 {
-            0
-        } else {
-            !((2u64 << (w1 & 63)) - 1)
-        };
-        for t in w2..self.l2.len() {
-            let v2 = self.l2[t] & if t == w2 { m2 } else { u64::MAX };
-            if v2 == 0 {
-                continue;
+        let l2 = &self.l2[K];
+        let l2_len = self.l2_len;
+        let mut t = probe.w2;
+        while t < l2_len {
+            let v2 = l2[t & (MAX_L2_WORDS - 1)] & if t == probe.w2 { probe.nm2 } else { u64::MAX };
+            if v2 != 0 {
+                let a = (t << 6) + (v2.trailing_zeros() as usize);
+                let b = (a << 6) + (self.l1[a][K].trailing_zeros() as usize);
+                return (b << 6) + (self.l0[b][K].trailing_zeros() as usize);
             }
-            let a = (t << 6) + (v2.trailing_zeros() as usize);
-            let b = (a << 6) + (self.l1[a].trailing_zeros() as usize);
-            return Some((b << 6) + (self.l0[b].trailing_zeros() as usize));
+            t += 1;
         }
-        None
+        NONE_RANK
     }
 }
 
 /// Per-distance-class match-finding state (`F`, `N`, or `S`).
 #[derive(Debug)]
 pub(crate) struct WindowState {
+    #[cfg(test)]
     pub(crate) reach: usize,
-    pub(crate) live: LiveSet,
     pub(crate) carry: usize,
     pub(crate) carry_dis: u32,
     /// Per block position: longest match length in this window (capped at `32`, or `0`).
@@ -528,10 +623,10 @@ pub(crate) struct WindowState {
 }
 
 impl WindowState {
-    pub(crate) const fn new(reach: usize) -> Self {
+    pub(crate) const fn new(_reach: usize) -> Self {
         Self {
-            reach,
-            live: LiveSet::new(),
+            #[cfg(test)]
+            reach: _reach,
             carry: 0,
             carry_dis: 0,
             len: Vec::new(),
@@ -586,6 +681,7 @@ pub struct HeavyEncodeScratch {
     pub(crate) sais: SaisScratch,
     pub(crate) sa: Vec<i32>,
     pub(crate) rank: Vec<i32>,
+    pub(crate) live: MultiLiveSet,
     pub(crate) windows: [WindowState; WINDOW_CNT],
     cost: Vec<u32>,
     arr: Vec<Arrival>,
@@ -607,6 +703,7 @@ impl HeavyEncodeScratch {
             sais: SaisScratch::new(),
             sa: Vec::new(),
             rank: Vec::new(),
+            live: MultiLiveSet::new(),
             windows: [
                 WindowState::new(window_reach(0)),
                 WindowState::new(window_reach(1)),
@@ -642,11 +739,9 @@ impl HeavyEncodeScratch {
                 .build_sa_and_rank(&src[seg0..se], &mut self.sa[..m], &mut self.rank[..m]);
         }
 
+        self.live.build(&self.sa[..m], m, ss, seg0, has_window);
         for (k, w) in self.windows.iter_mut().enumerate() {
             if has_window[k] {
-                let lo = (ss as i64) - (w.reach as i64) - (seg0 as i64);
-                let hi = (ss as i64) - (MIN_DIS as i64) - (seg0 as i64);
-                w.live.build(&self.sa[..m], m, lo, hi);
                 w.carry = 0;
                 w.carry_dis = 0;
             }
@@ -658,13 +753,16 @@ impl HeavyEncodeScratch {
     /// Populate per-position best `(len, dis)` matches across all active distance classes
     /// (`F <= 1 MiB`, `N <= 65,568`, `S <= 288`) for the block `[span.bs, span.be)` inside segment `[span.ss, se)`.
     #[inline(always)]
-    pub(crate) fn find_block_matches<K: LcpKernel>(
+    pub(crate) fn find_block_matches<const IS_BOOK_A: bool, K: LcpKernel>(
         &mut self,
         src: &[u8],
         span: BlockSpan,
-        has_window: [bool; WINDOW_CNT],
         kernel: &K,
     ) {
+        const REACH_F: usize = window_reach(0);
+        const REACH_N: usize = window_reach(1);
+        const REACH_S: usize = window_reach(2);
+
         let BlockSpan {
             seg0,
             ss,
@@ -675,28 +773,59 @@ impl HeavyEncodeScratch {
         let blen = be - bs;
         let hard = be.min(match_end_limit);
 
-        for w in &mut self.windows {
-            w.len.clear();
-            w.len.resize(blen, 0);
-            w.dis.clear();
-            w.dis.resize(blen, 0);
+        for (k, w) in self.windows.iter_mut().enumerate() {
+            if IS_BOOK_A || k > 0 {
+                if w.len.len() < blen {
+                    w.len.resize(blen, 0);
+                }
+                if w.dis.len() < blen {
+                    w.dis.resize(blen, 0);
+                }
+                if hard < be {
+                    let tail_start = hard.saturating_sub(bs);
+                    w.len[tail_start..blen].fill(0);
+                    w.dis[tail_start..blen].fill(0);
+                }
+            } else {
+                w.len.clear();
+                w.len.resize(blen, 0);
+                w.dis.clear();
+                w.dis.resize(blen, 0);
+            }
         }
 
-        let sa = &self.sa;
-        let rank = &self.rank;
+        let sa = self.sa.as_slice();
+        let rank = self.rank.as_slice();
+        let live = &mut self.live;
+
+        let [w0, w1, w2] = &mut self.windows;
+        let mut carry0 = w0.carry;
+        let mut carry_dis0 = w0.carry_dis;
+        let mut carry1 = w1.carry;
+        let mut carry_dis1 = w1.carry_dis;
+        let mut carry2 = w2.carry;
+        let mut carry_dis2 = w2.carry_dis;
+        let w0_len = &mut w0.len[..blen];
+        let w0_dis = &mut w0.dis[..blen];
+        let w1_len = &mut w1.len[..blen];
+        let w1_dis = &mut w1.dis[..blen];
+        let w2_len = &mut w2.len[..blen];
+        let w2_dis = &mut w2.dis[..blen];
 
         for p in bs..be {
             // Slide each active window's source range [p - reach, p - MIN_DIS].
             if p > ss {
-                for (k, w) in self.windows.iter_mut().enumerate() {
-                    if has_window[k] {
-                        if p >= seg0 + MIN_DIS {
-                            w.live.set(rank[p - MIN_DIS - seg0] as usize);
-                        }
-                        if p > seg0 + w.reach {
-                            w.live.clear(rank[p - w.reach - 1 - seg0] as usize);
-                        }
-                    }
+                if p >= seg0 + MIN_DIS {
+                    live.set_all::<IS_BOOK_A>(rank[p - MIN_DIS - seg0] as usize);
+                }
+                if IS_BOOK_A && p > seg0 + REACH_F {
+                    live.clear::<0>(rank[p - REACH_F - 1 - seg0] as usize);
+                }
+                if p > seg0 + REACH_N {
+                    live.clear::<1>(rank[p - REACH_N - 1 - seg0] as usize);
+                }
+                if p > seg0 + REACH_S {
+                    live.clear::<2>(rank[p - REACH_S - 1 - seg0] as usize);
                 }
             }
 
@@ -704,71 +833,256 @@ impl HeavyEncodeScratch {
                 continue;
             }
             let limit = SHORT_LEN.min(hard - p);
+            let reuse_lim = limit.max(REUSE_MIN);
 
-            // Gather all rank neighbors across windows first, then resolve positions, then compare LCPs.
-            let r = rank[p - seg0] as usize;
-            let mut search = [false; WINDOW_CNT];
-            let mut q = [None::<usize>; 2 * WINDOW_CNT];
-            for (k, w) in self.windows.iter().enumerate() {
-                let need = has_window[k] && w.carry < limit.max(REUSE_MIN);
-                search[k] = need;
-                if need {
-                    q[2 * k] = w.live.prev(r);
-                    q[2 * k + 1] = w.live.next(r);
-                }
-            }
+            let s0 = IS_BOOK_A && carry0 < reuse_lim;
+            let s1 = carry1 < reuse_lim;
+            let s2 = carry2 < reuse_lim;
 
-            let mut pos = [None::<usize>; 2 * WINDOW_CNT];
-            for j in 0..(2 * WINDOW_CNT) {
-                pos[j] = q[j].map(|rank_idx| seg0 + (sa[rank_idx] as usize));
-            }
+            if s0 || s1 || s2 {
+                // Gather all rank neighbors across windows first, reusing shared l0/l1 cache lines.
+                let r = rank[p - seg0] as usize;
+                let probe = LiveProbe::at(live, r);
 
-            let mut lcp_lens = [0usize; 2 * WINDOW_CNT];
-            let cap = (match_end_limit - p).min(CARRY_MAX);
-            for j in 0..(2 * WINDOW_CNT) {
-                let Some(pj) = pos[j] else {
-                    continue;
+                let (q0, q1) = if s0 {
+                    (live.prev_k::<0>(&probe), live.next_k::<0>(&probe))
+                } else {
+                    (NONE_RANK, NONE_RANK)
                 };
-                // Windows frequently share the exact same rank neighbor; reuse its LCP.
-                let mut dup = None;
-                for (t, &pt) in pos[..j].iter().enumerate() {
-                    if pt == Some(pj) {
-                        dup = Some(t);
-                        break;
+                let (q2, q3) = if s1 {
+                    (live.prev_k::<1>(&probe), live.next_k::<1>(&probe))
+                } else {
+                    (NONE_RANK, NONE_RANK)
+                };
+                let (q4, q5) = if s2 {
+                    (live.prev_k::<2>(&probe), live.next_k::<2>(&probe))
+                } else {
+                    (NONE_RANK, NONE_RANK)
+                };
+
+                // Deduplicate same-direction ranks before `sa` lookup and LCP comparison.
+                let dup2 = q2 == q0;
+                let dup3 = q3 == q1;
+                let dup4_2 = q4 == q2;
+                let dup4_0 = q4 == q0;
+                let dup5_3 = q5 == q3;
+                let dup5_1 = q5 == q1;
+
+                let pos0 = if q0 != NONE_RANK {
+                    seg0 + (sa[q0] as usize)
+                } else {
+                    NONE_RANK
+                };
+                let pos1 = if q1 != NONE_RANK {
+                    seg0 + (sa[q1] as usize)
+                } else {
+                    NONE_RANK
+                };
+                let pos2 = if dup2 {
+                    pos0
+                } else if q2 != NONE_RANK {
+                    seg0 + (sa[q2] as usize)
+                } else {
+                    NONE_RANK
+                };
+                let pos3 = if dup3 {
+                    pos1
+                } else if q3 != NONE_RANK {
+                    seg0 + (sa[q3] as usize)
+                } else {
+                    NONE_RANK
+                };
+                let pos4 = if dup4_2 {
+                    pos2
+                } else if dup4_0 {
+                    pos0
+                } else if q4 != NONE_RANK {
+                    seg0 + (sa[q4] as usize)
+                } else {
+                    NONE_RANK
+                };
+                let pos5 = if dup5_3 {
+                    pos3
+                } else if dup5_1 {
+                    pos1
+                } else if q5 != NONE_RANK {
+                    seg0 + (sa[q5] as usize)
+                } else {
+                    NONE_RANK
+                };
+
+                let cap = (match_end_limit - p).min(CARRY_MAX);
+                #[inline(always)]
+                fn measure_loaded<K: LcpKernel>(
+                    kernel: &K,
+                    src: &[u8],
+                    p: usize,
+                    pj: usize,
+                    q32: K::Query,
+                    cap: usize,
+                ) -> usize {
+                    let head = kernel.lcp32_loaded(q32, src[pj..pj + 32].try_into().unwrap());
+                    if head < 32 {
+                        head
+                    } else {
+                        32 + lcp_long(kernel, &src[p + 32..], &src[pj + 32..], cap - 32)
                     }
                 }
-                lcp_lens[j] = if let Some(t) = dup {
-                    lcp_lens[t]
+                let (l0, l1, l2, l3, l4, l5) = if cap >= 32 {
+                    let q32 = kernel.load_query(src[p..p + 32].try_into().unwrap());
+                    let l0 = if pos0 != NONE_RANK {
+                        measure_loaded(kernel, src, p, pos0, q32, cap)
+                    } else {
+                        0
+                    };
+                    let l1 = if pos1 != NONE_RANK {
+                        measure_loaded(kernel, src, p, pos1, q32, cap)
+                    } else {
+                        0
+                    };
+                    let l2 = if dup2 {
+                        l0
+                    } else if pos2 != NONE_RANK {
+                        measure_loaded(kernel, src, p, pos2, q32, cap)
+                    } else {
+                        0
+                    };
+                    let l3 = if dup3 {
+                        l1
+                    } else if pos3 != NONE_RANK {
+                        measure_loaded(kernel, src, p, pos3, q32, cap)
+                    } else {
+                        0
+                    };
+                    let l4 = if dup4_2 {
+                        l2
+                    } else if dup4_0 {
+                        l0
+                    } else if pos4 != NONE_RANK {
+                        measure_loaded(kernel, src, p, pos4, q32, cap)
+                    } else {
+                        0
+                    };
+                    let l5 = if dup5_3 {
+                        l3
+                    } else if dup5_1 {
+                        l1
+                    } else if pos5 != NONE_RANK {
+                        measure_loaded(kernel, src, p, pos5, q32, cap)
+                    } else {
+                        0
+                    };
+                    (l0, l1, l2, l3, l4, l5)
                 } else {
-                    lcp_long(kernel, &src[p..], &src[pj..], cap)
+                    let l0 = if pos0 != NONE_RANK {
+                        lcp_long(kernel, &src[p..], &src[pos0..], cap)
+                    } else {
+                        0
+                    };
+                    let l1 = if pos1 != NONE_RANK {
+                        lcp_long(kernel, &src[p..], &src[pos1..], cap)
+                    } else {
+                        0
+                    };
+                    let l2 = if dup2 {
+                        l0
+                    } else if pos2 != NONE_RANK {
+                        lcp_long(kernel, &src[p..], &src[pos2..], cap)
+                    } else {
+                        0
+                    };
+                    let l3 = if dup3 {
+                        l1
+                    } else if pos3 != NONE_RANK {
+                        lcp_long(kernel, &src[p..], &src[pos3..], cap)
+                    } else {
+                        0
+                    };
+                    let l4 = if dup4_2 {
+                        l2
+                    } else if dup4_0 {
+                        l0
+                    } else if pos4 != NONE_RANK {
+                        lcp_long(kernel, &src[p..], &src[pos4..], cap)
+                    } else {
+                        0
+                    };
+                    let l5 = if dup5_3 {
+                        l3
+                    } else if dup5_1 {
+                        l1
+                    } else if pos5 != NONE_RANK {
+                        lcp_long(kernel, &src[p..], &src[pos5..], cap)
+                    } else {
+                        0
+                    };
+                    (l0, l1, l2, l3, l4, l5)
                 };
+
+                #[inline(always)]
+                fn pick_best(p: usize, pos_a: usize, la: usize, pos_b: usize, lb: usize) -> (usize, u32) {
+                    let mut best_l = 0usize;
+                    let mut best_d = 0u32;
+                    if pos_a != NONE_RANK && la > 0 {
+                        best_l = la;
+                        best_d = (p - pos_a) as u32;
+                    }
+                    if pos_b != NONE_RANK {
+                        let db = (p - pos_b) as u32;
+                        if lb > best_l || (lb == best_l && lb > 0 && db < best_d) {
+                            best_l = lb;
+                            best_d = db;
+                        }
+                    }
+                    (best_l, best_d)
+                }
+
+                if s0 {
+                    (carry0, carry_dis0) = pick_best(p, pos0, l0, pos1, l1);
+                }
+                if s1 {
+                    (carry1, carry_dis1) = pick_best(p, pos2, l2, pos3, l3);
+                }
+                if s2 {
+                    (carry2, carry_dis2) = pick_best(p, pos4, l4, pos5, l5);
+                }
             }
 
             let i = p - bs;
-            for (k, w) in self.windows.iter_mut().enumerate() {
-                if search[k] {
-                    w.carry = 0;
-                    w.carry_dis = 0;
-                    for j in (2 * k)..(2 * k + 2) {
-                        let Some(pj) = pos[j] else {
-                            continue;
-                        };
-                        let l = lcp_lens[j];
-                        let d = (p - pj) as u32;
-                        // On equal length, prefer the closer distance.
-                        if l > w.carry || (l == w.carry && l > 0 && d < w.carry_dis) {
-                            w.carry = l;
-                            w.carry_dis = d;
-                        }
-                    }
+            if IS_BOOK_A {
+                if carry0 >= 2 {
+                    w0_len[i] = carry0.min(limit) as u8;
+                    w0_dis[i] = carry_dis0;
+                } else {
+                    w0_len[i] = 0;
+                    w0_dis[i] = 0;
                 }
-                if w.carry >= 2 {
-                    w.len[i] = w.carry.min(limit) as u8;
-                    w.dis[i] = w.carry_dis;
-                }
-                w.carry = w.carry.saturating_sub(1);
+                carry0 = carry0.saturating_sub(1);
             }
+            if carry1 >= 2 {
+                w1_len[i] = carry1.min(limit) as u8;
+                w1_dis[i] = carry_dis1;
+            } else {
+                w1_len[i] = 0;
+                w1_dis[i] = 0;
+            }
+            carry1 = carry1.saturating_sub(1);
+            if carry2 >= 2 {
+                w2_len[i] = carry2.min(limit) as u8;
+                w2_dis[i] = carry_dis2;
+            } else {
+                w2_len[i] = 0;
+                w2_dis[i] = 0;
+            }
+            carry2 = carry2.saturating_sub(1);
         }
+
+        w0.carry = carry0;
+        w0.carry_dis = carry_dis0;
+        w1.carry = carry1;
+        w1.carry_dis = carry_dis1;
+        w2.carry = carry2;
+        w2.carry_dis = carry_dis2;
     }
 
     /// Scalar entry point to find matches for a single block (used in tests).
@@ -779,7 +1093,11 @@ impl HeavyEncodeScratch {
         span: BlockSpan,
         has_window: [bool; WINDOW_CNT],
     ) {
-        self.find_block_matches(src, span, has_window, &ScalarLcp);
+        if has_window[0] {
+            self.find_block_matches::<true, _>(src, span, &ScalarLcp);
+        } else {
+            self.find_block_matches::<false, _>(src, span, &ScalarLcp);
+        }
     }
 
     /// Run the codebook-priced DP shortest-path parse over block `[span.bs, span.be)` and backtrack
@@ -1195,12 +1513,11 @@ impl HeavyEncodeScratch {
         ScratchCaps {
             sa: self.sa.capacity(),
             rank: self.rank.capacity(),
+            live_l0: self.live.l0.capacity(),
+            live_l1: self.live.l1.capacity(),
             windows: core::array::from_fn(|k| {
                 let w = &self.windows[k];
                 WindowCaps {
-                    l0: w.live.l0.capacity(),
-                    l1: w.live.l1.capacity(),
-                    l2: w.live.l2.capacity(),
                     len: w.len.capacity(),
                     dis: w.dis.capacity(),
                 }
@@ -1216,9 +1533,6 @@ impl HeavyEncodeScratch {
 #[cfg(test)]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct WindowCaps {
-    l0: usize,
-    l1: usize,
-    l2: usize,
     len: usize,
     dis: usize,
 }
@@ -1228,6 +1542,8 @@ pub(crate) struct WindowCaps {
 pub(crate) struct ScratchCaps {
     sa: usize,
     rank: usize,
+    live_l0: usize,
+    live_l1: usize,
     windows: [WindowCaps; WINDOW_CNT],
     cost: usize,
     arr: usize,
@@ -1238,17 +1554,20 @@ pub(crate) struct ScratchCaps {
 /// Longest common prefix of `a` and `b` up to `max_len`, using 32-byte `LcpKernel` chunks.
 #[inline(always)]
 pub(crate) fn lcp_long<K: LcpKernel>(kernel: &K, a: &[u8], b: &[u8], max_len: usize) -> usize {
+    let (a_chunks, a_rem) = a[..max_len].as_chunks::<32>();
+    let (b_chunks, b_rem) = b[..max_len].as_chunks::<32>();
     let mut i = 0usize;
-    while i + 32 <= max_len {
-        let av: &[u8; 32] = a[i..i + 32].try_into().unwrap();
-        let bv: &[u8; 32] = b[i..i + 32].try_into().unwrap();
-        let len = kernel.lcp32(av, bv);
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        let len = kernel.lcp32(ac, bc);
         i += len;
         if len < 32 {
             return i;
         }
     }
-    while i < max_len && a[i] == b[i] {
+    for (&ab, &bb) in a_rem.iter().zip(b_rem.iter()) {
+        if ab != bb {
+            break;
+        }
         i += 1;
     }
     i
@@ -1342,7 +1661,7 @@ fn encode_l6_book<const IS_BOOK_A: bool, K: LcpKernel>(
                 be,
                 match_end_limit,
             };
-            scratch.find_block_matches(src, span, book.has_window, &kernel);
+            scratch.find_block_matches::<IS_BOOK_A, K>(src, span, &kernel);
             scratch.parse_block::<IS_BOOK_A, K>(src, span, rep, &kernel);
             let next_rep = writer.emit_block_rev(&src[bs..be], &scratch.block_tokens, true)?;
             rep = next_rep.unwrap_or(0) as u32;
