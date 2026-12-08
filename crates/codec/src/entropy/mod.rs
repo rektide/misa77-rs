@@ -9,6 +9,7 @@ pub mod huffman;
 pub mod huffman_enc;
 pub mod offset;
 pub mod transform;
+pub mod writer;
 
 pub use decode::{
     EntropyBlockStats, EntropyScratch, EntropyStats, decode_into, decode_into_with_scratch,
