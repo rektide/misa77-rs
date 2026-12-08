@@ -115,121 +115,119 @@ pub const fn history_for(codebook: HeavyCodebook) -> usize {
     }
 }
 
+/// Packed per-length metadata for new-distance (`F`/`N`/`S`) DP transitions.
+///
+/// Aligned to 64 bytes (one cache line per distinct length) and padded so all inner-loop
+/// lookups (`lits[same_idx & 3]`, `code[best_lit & 31]`) are bounds-check-free.
+#[repr(align(64))]
+#[derive(Copy, Clone)]
+struct MatchLenEntry {
+    /// Allowed literal bitmasks pre-masked for each subset of smaller windows sharing `(len, dis)`:
+    /// - `W = 2 (S)`: `lits[0]`
+    /// - `W = 1 (N)`: `lits[same_s]`
+    /// - `W = 0 (F)`: `lits[same_n | (same_s << 1)]`
+    lits: [u32; 4],
+    shifted: u32,
+    shifted0: u32,
+    len: u8,
+    _pad: [u8; 7],
+    code: [u8; 32],
+}
+
+impl MatchLenEntry {
+    const EMPTY: Self = Self {
+        lits: [0; 4],
+        shifted: 0,
+        shifted0: 0,
+        len: 0,
+        _pad: [0; 7],
+        code: [0; 32],
+    };
+}
+
 /// Compile-time rearranged codebook lookup tables used by the Level-6 DP parser.
 struct ParseBook {
-    /// `L` codes in ascending literal count.
+    /// `L` codes in ascending literal count: `(lit, code)`.
     l_cnt: usize,
-    l_lit: [u32; HEAVY_CODEBOOK_SIZE],
-    l_code: [u8; HEAVY_CODEBOOK_SIZE],
+    l_entries: [(u32, u8); HEAVY_CODEBOOK_SIZE],
 
-    /// Short `R` codes (`len <= 32`) grouped by literal count, ascending length.
-    r_cnt: [usize; MAX_LIT + 1],
-    r_len: [[u8; SHORT_LEN]; MAX_LIT + 1],
-    r_code: [[u8; SHORT_LEN]; MAX_LIT + 1],
+    /// Short `R` codes (`len <= 32`) grouped by literal count (padded to 32 for mask indexing),
+    /// ascending length `(len, code)`, terminated by `(u8::MAX, 0)`.
+    r_entries: [[(u8, u8); SHORT_LEN + 1]; 32],
     /// Bit `l` set iff some short `R` code has `lit == l`.
     r_lits: u64,
     has_r: bool,
+    r_shifted: [u64; 32],
 
-    /// Big `R` codes (`len > 32`, all `lit == 0`) in ascending match length.
+    /// Big `R` codes (`len > 32`, all `lit == 0`) in ascending match length: `(len, code)`.
     big_cnt: usize,
-    big_len: [u32; HEAVY_CODEBOOK_SIZE],
-    big_code: [u8; HEAVY_CODEBOOK_SIZE],
+    big_entries: [(u32, u8); HEAVY_CODEBOOK_SIZE],
 
-    /// `F`/`N`/`S` codes per window: distinct lengths (ascending), literal bitmask per length,
-    /// and direct `(window, lit, len) -> code` lookup.
+    /// Packed `F`/`N`/`S` entries per window in ascending match length.
     m_cnt: [usize; WINDOW_CNT],
-    m_len: [[u8; SHORT_LEN]; WINDOW_CNT],
-    lits: [[u32; SHORT_LEN + 2]; WINDOW_CNT],
-    code: [[[u8; SHORT_LEN + 1]; MAX_LIT + 1]; WINDOW_CNT],
+    min_len: [usize; WINDOW_CNT],
+    m_entries: [[MatchLenEntry; SHORT_LEN]; WINDOW_CNT],
     has_window: [bool; WINDOW_CNT],
-
-    /// Shift-dominance bitmasks (exact): skip `(l, m)` when `(l - 1, m + 1)` exists and covers it.
-    shifted: [[u32; SHORT_LEN + 1]; WINDOW_CNT],
-    shifted0: [[u32; SHORT_LEN + 1]; WINDOW_CNT],
-    r_shifted: [u64; MAX_LIT + 1],
 
     /// Maximum history distance needed by the match finder.
     history: usize,
 }
 
-const fn insert_u32(
-    vals: &mut [u32; HEAVY_CODEBOOK_SIZE],
-    codes: &mut [u8; HEAVY_CODEBOOK_SIZE],
+const fn insert_u32_pair(
+    entries: &mut [(u32, u8); HEAVY_CODEBOOK_SIZE],
     n: &mut usize,
     v: u32,
     c: u8,
 ) {
     let mut j = *n;
     *n += 1;
-    while j > 0 && vals[j - 1] > v {
-        vals[j] = vals[j - 1];
-        codes[j] = codes[j - 1];
+    while j > 0 && entries[j - 1].0 > v {
+        entries[j] = entries[j - 1];
         j -= 1;
     }
-    vals[j] = v;
-    codes[j] = c;
+    entries[j] = (v, c);
 }
 
-const fn insert_u8(
-    vals: &mut [u8; SHORT_LEN],
-    codes: &mut [u8; SHORT_LEN],
-    n: &mut usize,
-    v: u8,
-    c: u8,
-) {
+const fn insert_u8_pair(entries: &mut [(u8, u8); SHORT_LEN + 1], n: &mut usize, v: u8, c: u8) {
     let mut j = *n;
     *n += 1;
-    while j > 0 && vals[j - 1] > v {
-        vals[j] = vals[j - 1];
-        codes[j] = codes[j - 1];
+    while j > 0 && entries[j - 1].0 > v {
+        entries[j] = entries[j - 1];
         j -= 1;
     }
-    vals[j] = v;
-    codes[j] = c;
+    entries[j] = (v, c);
 }
 
 impl ParseBook {
     const fn from_codebook(cb: &[HeavyEntry; HEAVY_CODEBOOK_SIZE]) -> Self {
         let mut l_cnt = 0usize;
-        let mut l_lit = [0u32; HEAVY_CODEBOOK_SIZE];
-        let mut l_code = [0u8; HEAVY_CODEBOOK_SIZE];
+        let mut l_entries = [(0u32, 0u8); HEAVY_CODEBOOK_SIZE];
 
-        let mut r_cnt = [0usize; MAX_LIT + 1];
-        let mut r_len = [[0u8; SHORT_LEN]; MAX_LIT + 1];
-        let mut r_code = [[0u8; SHORT_LEN]; MAX_LIT + 1];
+        let mut r_cnt = [0usize; 32];
+        let mut r_entries = [[(u8::MAX, 0u8); SHORT_LEN + 1]; 32];
         let mut r_lits = 0u64;
         let mut has_r = false;
 
         let mut big_cnt = 0usize;
-        let mut big_len = [0u32; HEAVY_CODEBOOK_SIZE];
-        let mut big_code = [0u8; HEAVY_CODEBOOK_SIZE];
+        let mut big_entries = [(0u32, 0u8); HEAVY_CODEBOOK_SIZE];
 
-        let mut m_cnt = [0usize; WINDOW_CNT];
-        let mut m_len = [[0u8; SHORT_LEN]; WINDOW_CNT];
         let mut lits = [[0u32; SHORT_LEN + 2]; WINDOW_CNT];
         let mut code = [[[0u8; SHORT_LEN + 1]; MAX_LIT + 1]; WINDOW_CNT];
-        let mut has_window = [false; WINDOW_CNT];
-
-        let mut shifted = [[0u32; SHORT_LEN + 1]; WINDOW_CNT];
-        let mut shifted0 = [[0u32; SHORT_LEN + 1]; WINDOW_CNT];
-        let mut r_shifted = [0u64; MAX_LIT + 1];
-        let mut history = 0usize;
 
         let mut c = 0usize;
         while c < HEAVY_CODEBOOK_SIZE {
             let e = cb[c];
             match e.kind {
                 HeavyKind::L => {
-                    insert_u32(&mut l_lit, &mut l_code, &mut l_cnt, e.lit, c as u8);
+                    insert_u32_pair(&mut l_entries, &mut l_cnt, e.lit, c as u8);
                 }
                 HeavyKind::R => {
                     if (e.len as usize) > SHORT_LEN {
-                        insert_u32(&mut big_len, &mut big_code, &mut big_cnt, e.len, c as u8);
+                        insert_u32_pair(&mut big_entries, &mut big_cnt, e.len, c as u8);
                     } else {
                         let lit = e.lit as usize;
-                        insert_u8(
-                            &mut r_len[lit],
-                            &mut r_code[lit],
+                        insert_u8_pair(
+                            &mut r_entries[lit],
                             &mut r_cnt[lit],
                             e.len as u8,
                             c as u8,
@@ -249,20 +247,47 @@ impl ParseBook {
             c += 1;
         }
 
+        let mut m_cnt = [0usize; WINDOW_CNT];
+        let mut min_len = [usize::MAX; WINDOW_CNT];
+        let mut m_entries = [[MatchLenEntry::EMPTY; SHORT_LEN]; WINDOW_CNT];
+        let mut has_window = [false; WINDOW_CNT];
+        let mut history = 0usize;
+
         let mut w = 0usize;
         while w < WINDOW_CNT {
             let mut len = 1usize;
             while len <= SHORT_LEN {
-                if lits[w][len] != 0 {
-                    m_len[w][m_cnt[w]] = len as u8;
+                let raw = lits[w][len];
+                if raw != 0 {
+                    let idx = m_cnt[w];
                     m_cnt[w] += 1;
-                    shifted[w][len] = (lits[w][len + 1] << 1) & lits[w][len];
-                    shifted0[w][len] = lits[w][len + 1] & lits[w][len] & 1;
+                    let mut entry = MatchLenEntry::EMPTY;
+                    entry.len = len as u8;
+                    entry.shifted = (lits[w][len + 1] << 1) & raw;
+                    entry.shifted0 = lits[w][len + 1] & raw & 1;
+                    if w == 2 {
+                        entry.lits = [raw, raw, raw, raw];
+                    } else if w == 1 {
+                        let no_s = raw & !lits[2][len];
+                        entry.lits = [raw, no_s, raw, no_s];
+                    } else {
+                        let no_n = raw & !lits[1][len];
+                        let no_s = raw & !lits[2][len];
+                        let no_ns = no_n & !lits[2][len];
+                        entry.lits = [raw, no_n, no_s, no_ns];
+                    }
+                    let mut lit = 0usize;
+                    while lit <= MAX_LIT {
+                        entry.code[lit] = code[w][lit][len];
+                        lit += 1;
+                    }
+                    m_entries[w][idx] = entry;
                 }
                 len += 1;
             }
             has_window[w] = m_cnt[w] > 0;
             if has_window[w] {
+                min_len[w] = m_entries[w][0].len as usize;
                 let reach = window_reach(w);
                 if reach > history {
                     history = reach;
@@ -271,14 +296,15 @@ impl ParseBook {
             w += 1;
         }
 
+        let mut r_shifted = [0u64; 32];
         let mut l = 1usize;
         while l <= MAX_LIT {
             let mut j = 0usize;
             while j < r_cnt[l] {
                 let mut i = 0usize;
                 while i < r_cnt[l - 1] {
-                    if r_len[l - 1][i] == r_len[l][j] + 1 {
-                        r_shifted[l] |= 1u64 << r_len[l][j];
+                    if r_entries[l - 1][i].0 == r_entries[l][j].0 + 1 {
+                        r_shifted[l] |= 1u64 << r_entries[l][j].0;
                     }
                     i += 1;
                 }
@@ -289,24 +315,17 @@ impl ParseBook {
 
         Self {
             l_cnt,
-            l_lit,
-            l_code,
-            r_cnt,
-            r_len,
-            r_code,
+            l_entries,
+            r_entries,
             r_lits,
             has_r,
-            big_cnt,
-            big_len,
-            big_code,
-            m_cnt,
-            m_len,
-            lits,
-            code,
-            has_window,
-            shifted,
-            shifted0,
             r_shifted,
+            big_cnt,
+            big_entries,
+            m_cnt,
+            min_len,
+            m_entries,
+            has_window,
             history,
         }
     }
@@ -315,23 +334,18 @@ impl ParseBook {
 const BOOK_A: ParseBook = ParseBook::from_codebook(&CODEBOOK_A);
 const BOOK_S: ParseBook = ParseBook::from_codebook(&CODEBOOK_S);
 
+const _: () = {
+    assert!(BOOK_A.has_window[0] && BOOK_A.has_window[1] && BOOK_A.has_window[2]);
+    assert!(!BOOK_S.has_window[0] && BOOK_S.has_window[1] && BOOK_S.has_window[2]);
+    assert!(BOOK_A.r_lits < (1u64 << (MAX_LIT + 1)));
+    assert!(BOOK_S.r_lits < (1u64 << (MAX_LIT + 1)));
+};
+
 /// Return a 48-bit mask where bit `i` (`0..48`) is set iff `a[i] != b[i]`.
+#[cfg(test)]
 #[inline(always)]
 fn mismatch48(a: &[u8; 48], b: &[u8; 48]) -> u64 {
-    const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    const GATHER: u64 = 0x0102_0408_1020_4080;
-    let mut m = 0u64;
-    let mut j = 0usize;
-    while j < 6 {
-        let off = 8 * j;
-        let va = u64::from_le_bytes(a[off..off + 8].try_into().unwrap());
-        let vb = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
-        let x = va ^ vb;
-        let hi = (((x & LOW7) + LOW7) | x) & !LOW7;
-        m |= (((hi >> 7).wrapping_mul(GATHER)) >> 56) << off;
-        j += 1;
-    }
-    m
+    crate::light::encode::mismatch48_scalar(a, b)
 }
 
 /// 3-level 64-way hierarchical bitset tracking which suffix-array ranks are
@@ -643,6 +657,7 @@ impl HeavyEncodeScratch {
 
     /// Populate per-position best `(len, dis)` matches across all active distance classes
     /// (`F <= 1 MiB`, `N <= 65,568`, `S <= 288`) for the block `[span.bs, span.be)` inside segment `[span.ss, se)`.
+    #[inline(always)]
     pub(crate) fn find_block_matches<K: LcpKernel>(
         &mut self,
         src: &[u8],
@@ -769,15 +784,16 @@ impl HeavyEncodeScratch {
 
     /// Run the codebook-priced DP shortest-path parse over block `[span.bs, span.be)` and backtrack
     /// the optimal token list (in reverse execution order) into `self.block_tokens`.
-    fn parse_block<K: LcpKernel>(
+    #[inline(always)]
+    fn parse_block<const IS_BOOK_A: bool, K: LcpKernel>(
         &mut self,
         src: &[u8],
         span: BlockSpan,
-        book: &ParseBook,
         init_rep: u32,
         kernel: &K,
     ) {
         crate::zone!("heavy.encode.parse");
+        let book: &'static ParseBook = if IS_BOOK_A { &BOOK_A } else { &BOOK_S };
         let bs = span.bs;
         let be = span.be;
         let blen = be - bs;
@@ -789,10 +805,16 @@ impl HeavyEncodeScratch {
         self.arr.resize(lim + 1, Arrival::default());
         self.rep_at.resize(lim + 1, 0);
 
-        let cost = &mut self.cost;
-        let arr = &mut self.arr;
-        let rep_at = &mut self.rep_at;
-        let win = &self.windows;
+        let cost = &mut self.cost[..=lim];
+        let arr = &mut self.arr[..=lim];
+        let rep_at = &mut self.rep_at[..=lim];
+
+        let w0_len = &self.windows[0].len[..lim];
+        let w0_dis = &self.windows[0].dis[..lim];
+        let w1_len = &self.windows[1].len[..lim];
+        let w1_dis = &self.windows[1].dis[..lim];
+        let w2_len = &self.windows[2].len[..lim];
+        let w2_dis = &self.windows[2].dis[..lim];
 
         cost[0] = 0;
         arr[0] = Arrival::of(0, 0, 0);
@@ -826,145 +848,246 @@ impl HeavyEncodeScratch {
         };
 
         #[inline(always)]
-        fn relax(cost: &mut [u32], arr: &mut [Arrival], x: usize, c: u32, a: Arrival) {
-            let take = c <= cost[x];
-            cost[x] = if take { c } else { cost[x] };
-            arr[x] = if take { a } else { arr[x] };
+        fn relax_tail(
+            cost_tail: &mut [u32],
+            arr_tail: &mut [Arrival],
+            off: usize,
+            c: u32,
+            a: Arrival,
+        ) {
+            let old_c = cost_tail[off];
+            let old_a = arr_tail[off];
+            let take = c <= old_c;
+            cost_tail[off] = core::hint::select_unpredictable(take, c, old_c);
+            arr_tail[off] = core::hint::select_unpredictable(take, a, old_a);
         }
 
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn relax_window<const W: usize>(
+            entries: &[MatchLenEntry],
+            cost_tail: &mut [u32],
+            arr_tail: &mut [Arrival],
+            p: usize,
+            ml: usize,
+            d: u32,
+            same_idx: usize,
+            prev_len: usize,
+            prev_cheaper: bool,
+            c_lit: &[u32; 32],
+            pre_plus1: &[u32; 32],
+            pre_lit_plus1: &[usize; 32],
+        ) {
+            let extra = UNIT
+                + TOKEN_COST
+                + (WINDOW_KINDS[W].offset_bytes() as u32) * UNIT
+                + if d < NEAR_DIS { NEAR_COST } else { 0 };
+            let shifted0_mask = if prev_cheaper { u32::MAX } else { 0 };
+
+            for entry in entries {
+                let len = usize::from(entry.len);
+                if len > ml {
+                    break;
+                }
+                let mut mask = entry.lits[same_idx & 3];
+                if len < prev_len {
+                    let dom = entry.shifted | (entry.shifted0 & shifted0_mask);
+                    mask &= !dom;
+                }
+                if mask == 0 {
+                    continue;
+                }
+
+                // Prefix `0..a` all exist in `mask` -> O(1) branchless prefix-min lookup.
+                let a = ((!mask).trailing_zeros() as usize) & 31;
+                let mut best = pre_plus1[a];
+                let mut best_lit = pre_lit_plus1[a];
+                let mut s = (mask >> a) << a;
+                while s != 0 {
+                    let l = (s.trailing_zeros() as usize) & 31;
+                    s &= s - 1;
+                    let c = c_lit[l];
+                    let take = c < best;
+                    best = if take { c } else { best };
+                    best_lit = if take { l } else { best_lit };
+                }
+                if best < COST_INF {
+                    let code = entry.code[best_lit & 31];
+                    relax_tail(
+                        cost_tail,
+                        arr_tail,
+                        len,
+                        best + extra,
+                        Arrival::of(p - best_lit, code, d),
+                    );
+                }
+            }
+        }
+
+        let s_entries = &book.m_entries[2][..book.m_cnt[2]];
+        let n_entries = &book.m_entries[1][..book.m_cnt[1]];
+        let f_entries = &book.m_entries[0][..book.m_cnt[0]];
+        let l_entries = &book.l_entries[..book.l_cnt];
+        let big_entries = &book.big_entries[..book.big_cnt];
+
         for p in 0..lim {
-            let room = lim - p;
-            let cp = cost[p];
+            let (cost_head, cost_tail) = cost.split_at_mut(p);
+            let arr_tail = &mut arr[p..];
+            let room = cost_tail.len() - 1;
+            let cp = cost_tail[0];
 
             // Repeat distance after the best path to `p`: a match sets it; an L token inherits it.
             let r = if p > 0 {
-                let d = arr[p].dis();
-                if d != 0 { d } else { rep_at[arr[p].from()] }
+                let ap0 = arr_tail[0];
+                let d = ap0.dis();
+                if d != 0 { d } else { rep_at[ap0.from()] }
             } else {
                 init_rep
             };
             rep_at[p] = r;
 
-            // New-distance matches starting at `p` (token begins at `p - lit`).
-            let mut pre = [0u32; MAX_LIT + 1];
-            let mut pre_lit = [0usize; MAX_LIT + 1];
-            let mut gathered = false;
+            // Check whether any active window has a usable match at `p`.
+            let ml_s = usize::from(w2_len[p]).min(room);
+            let ml_n = usize::from(w1_len[p]).min(room);
+            let ml_f = if IS_BOOK_A {
+                usize::from(w0_len[p]).min(room)
+            } else {
+                0
+            };
 
-            // Smallest window (cheapest offset) first: S (2) -> N (1) -> F (0).
-            for w in (0..WINDOW_CNT).rev() {
-                if !book.has_window[w] {
-                    continue;
-                }
-                let ml = usize::from(win[w].len[p]).min(room);
-                if ml < usize::from(book.m_len[w][0]) {
-                    continue;
-                }
+            let do_s = ml_s >= book.min_len[2];
+            let do_n = ml_n >= book.min_len[1];
+            let do_f = IS_BOOK_A && ml_f >= book.min_len[0];
 
-                if !gathered {
-                    for l in 0..=MAX_LIT {
-                        let c = if l <= p {
-                            cost[p - l] + (l as u32) * UNIT
-                        } else {
-                            COST_INF
-                        };
-                        let take = l == 0 || c < pre[l - 1];
-                        pre[l] = if take { c } else { pre[l - 1] };
-                        pre_lit[l] = if take { l } else { pre_lit[l - 1] };
+            if do_s || do_n || do_f {
+                let mut c_lit = [COST_INF; 32];
+                let mut pre_plus1 = [COST_INF; 32];
+                let mut pre_lit_plus1 = [0usize; 32];
+
+                c_lit[0] = cp;
+                pre_plus1[1] = cp;
+                pre_lit_plus1[1] = 0;
+
+                let mut best_c = cp;
+                let mut best_l = 0usize;
+                if p >= MAX_LIT {
+                    let prev_costs = &cost_head[p - MAX_LIT..p];
+                    for l in 1..=MAX_LIT {
+                        let c = prev_costs[MAX_LIT - l] + (l as u32) * UNIT;
+                        c_lit[l] = c;
+                        let take = c < best_c;
+                        best_c = if take { c } else { best_c };
+                        best_l = if take { l } else { best_l };
+                        pre_plus1[l + 1] = best_c;
+                        pre_lit_plus1[l + 1] = best_l;
                     }
-                    gathered = true;
-                }
-
-                let d = win[w].dis[p];
-
-                // A smaller window with the exact same match has cheaper offset bytes,
-                // so only relax `(lit, len)` pairs missing from those smaller windows.
-                let mut same = 0u32;
-                for v in (w + 1)..WINDOW_CNT {
-                    if book.has_window[v] && win[v].dis[p] == d && win[v].len[p] == win[w].len[p] {
-                        same |= 1u32 << v;
-                    }
-                }
-
-                let extra = UNIT
-                    + TOKEN_COST
-                    + (WINDOW_KINDS[w].offset_bytes() as u32) * UNIT
-                    + if d < NEAR_DIS { NEAR_COST } else { 0 };
-
-                let prev_len = if p > 0 && win[w].dis[p - 1] == d {
-                    usize::from(win[w].len[p - 1]).min(room + 1)
                 } else {
-                    0
-                };
-                let prev_cheaper = p > 0 && cost[p - 1] <= cp;
-
-                for j in 0..book.m_cnt[w] {
-                    let len = usize::from(book.m_len[w][j]);
-                    if len > ml {
-                        break;
-                    }
-                    let mut mask = book.lits[w][len];
-                    for (v, lits_v) in book.lits.iter().enumerate().skip(w + 1) {
-                        if ((same >> v) & 1) != 0 {
-                            mask &= !lits_v[len];
-                        }
-                    }
-                    if len < prev_len {
-                        let dom = book.shifted[w][len]
-                            | if prev_cheaper {
-                                book.shifted0[w][len]
-                            } else {
-                                0
-                            };
-                        mask &= !dom;
-                    }
-                    if mask == 0 {
-                        continue;
-                    }
-
-                    // Prefix `0..a` all exist in `mask` -> O(1) prefix-min lookup.
-                    let a = (!mask).trailing_zeros() as usize;
-                    let mut best = if a > 0 { pre[a - 1] } else { COST_INF };
-                    let mut best_lit = if a > 0 { pre_lit[a - 1] } else { 0 };
-                    let mut s = (mask >> a) << a;
-                    while s != 0 {
-                        let l = s.trailing_zeros() as usize;
-                        s &= s - 1;
+                    for l in 1..=MAX_LIT {
                         let c = if l <= p {
-                            cost[p - l] + (l as u32) * UNIT
+                            cost_head[p - l] + (l as u32) * UNIT
                         } else {
                             COST_INF
                         };
-                        if c < best {
-                            best = c;
-                            best_lit = l;
-                        }
+                        c_lit[l] = c;
+                        let take = c < best_c;
+                        best_c = if take { c } else { best_c };
+                        best_l = if take { l } else { best_l };
+                        pre_plus1[l + 1] = best_c;
+                        pre_lit_plus1[l + 1] = best_l;
                     }
-                    if best < COST_INF {
-                        relax(
-                            cost,
-                            arr,
-                            p + len,
-                            best + extra,
-                            Arrival::of(p - best_lit, book.code[w][best_lit][len], d),
-                        );
-                    }
+                }
+
+                let prev_cheaper = cost_head.last().is_some_and(|&c| c <= cp);
+
+                // Smallest window (cheapest offset) first: S (2) -> N (1) -> F (0).
+                if do_s {
+                    let d = w2_dis[p];
+                    let prev_len = if p > 0 && w2_dis[p - 1] == d {
+                        usize::from(w2_len[p - 1]).min(room + 1)
+                    } else {
+                        0
+                    };
+                    relax_window::<2>(
+                        s_entries,
+                        cost_tail,
+                        arr_tail,
+                        p,
+                        ml_s,
+                        d,
+                        0,
+                        prev_len,
+                        prev_cheaper,
+                        &c_lit,
+                        &pre_plus1,
+                        &pre_lit_plus1,
+                    );
+                }
+
+                if do_n {
+                    let d = w1_dis[p];
+                    let same_s = usize::from(w2_dis[p] == d && w2_len[p] == w1_len[p]);
+                    let prev_len = if p > 0 && w1_dis[p - 1] == d {
+                        usize::from(w1_len[p - 1]).min(room + 1)
+                    } else {
+                        0
+                    };
+                    relax_window::<1>(
+                        n_entries,
+                        cost_tail,
+                        arr_tail,
+                        p,
+                        ml_n,
+                        d,
+                        same_s,
+                        prev_len,
+                        prev_cheaper,
+                        &c_lit,
+                        &pre_plus1,
+                        &pre_lit_plus1,
+                    );
+                }
+
+                if do_f {
+                    let d = w0_dis[p];
+                    let same_n = usize::from(w1_dis[p] == d && w1_len[p] == w0_len[p]);
+                    let same_s = usize::from(w2_dis[p] == d && w2_len[p] == w0_len[p]);
+                    let same_idx = same_n | (same_s << 1);
+                    let prev_len = if p > 0 && w0_dis[p - 1] == d {
+                        usize::from(w0_len[p - 1]).min(room + 1)
+                    } else {
+                        0
+                    };
+                    relax_window::<0>(
+                        f_entries,
+                        cost_tail,
+                        arr_tail,
+                        p,
+                        ml_f,
+                        d,
+                        same_idx,
+                        prev_len,
+                        prev_cheaper,
+                        &c_lit,
+                        &pre_plus1,
+                        &pre_lit_plus1,
+                    );
                 }
             }
 
             let base = cp + UNIT + TOKEN_COST;
 
             // Literal-only runs (`L`).
-            for j in 0..book.l_cnt {
-                let l = book.l_lit[j] as usize;
+            for &(l_u32, code) in l_entries {
+                let l = l_u32 as usize;
                 if l > room {
                     break;
                 }
-                relax(
-                    cost,
-                    arr,
-                    p + l,
-                    base + (l as u32) * UNIT,
-                    Arrival::of(p, book.l_code[j], 0),
+                relax_tail(
+                    cost_tail,
+                    arr_tail,
+                    l,
+                    base + l_u32 * UNIT,
+                    Arrival::of(p, code, 0),
                 );
             }
 
@@ -975,10 +1098,10 @@ impl HeavyEncodeScratch {
 
             let ap = bs + p;
             let ru = r as usize;
-            let miss = if ap + 48 <= src.len() {
+            let miss = if ap + 48 <= src.len() && ru <= ap {
                 let a: &[u8; 48] = src[ap..ap + 48].try_into().unwrap();
                 let b: &[u8; 48] = src[ap - ru..ap - ru + 48].try_into().unwrap();
-                mismatch48(a, b)
+                kernel.mismatch48(a, b)
             } else {
                 let mut m = 0u64;
                 for t in 0..48usize {
@@ -998,7 +1121,7 @@ impl HeavyEncodeScratch {
 
             let mut cand = !miss & book.r_lits & room_lits;
             while cand != 0 {
-                let l = cand.trailing_zeros() as usize;
+                let l = (cand.trailing_zeros() as usize) & 31;
                 cand &= cand - 1;
                 let shifted_miss = miss >> l;
                 let run = if shifted_miss != 0 {
@@ -1015,42 +1138,30 @@ impl HeavyEncodeScratch {
                     0
                 };
 
-                for j in 0..book.r_cnt[l] {
-                    let rlen = usize::from(book.r_len[l][j]);
+                for &(rlen_u8, rcode) in &book.r_entries[l] {
+                    let rlen = usize::from(rlen_u8);
                     if rlen > ml {
                         break;
                     }
                     if ((dom >> rlen) & 1) == 0 {
-                        relax(
-                            cost,
-                            arr,
-                            p + l + rlen,
-                            c,
-                            Arrival::of(p, book.r_code[l][j], r),
-                        );
+                        relax_tail(cost_tail, arr_tail, l + rlen, c, Arrival::of(p, rcode, r));
                     }
                 }
             }
 
             // Big repeats (`len > 32`, `lit == 0`), only when all 48 bytes matched.
-            if book.big_cnt > 0
+            if !big_entries.is_empty()
                 && (miss & ((1u64 << 48) - 1)) == 0
-                && room >= book.big_len[0] as usize
+                && room >= big_entries[0].0 as usize
             {
-                let cap = room.min(book.big_len[book.big_cnt - 1] as usize);
+                let cap = room.min(big_entries[big_entries.len() - 1].0 as usize);
                 let ml = rep_len(ap, r, cap);
-                for j in 0..book.big_cnt {
-                    let bl = book.big_len[j] as usize;
+                for &(bl_u32, bcode) in big_entries {
+                    let bl = bl_u32 as usize;
                     if bl > ml {
                         break;
                     }
-                    relax(
-                        cost,
-                        arr,
-                        p + bl,
-                        rep_base,
-                        Arrival::of(p, book.big_code[j], r),
-                    );
+                    relax_tail(cost_tail, arr_tail, bl, rep_base, Arrival::of(p, bcode, r));
                 }
             }
         }
@@ -1058,7 +1169,7 @@ impl HeavyEncodeScratch {
         // Choose the cheapest commit position `x` in `0..=lim`; remaining bytes are trailing literals.
         let mut commit = 0usize;
         let mut best_total = u64::MAX;
-        for (x, &cx) in cost[..=lim].iter().enumerate() {
+        for (x, &cx) in cost.iter().enumerate() {
             if cx < COST_INF {
                 let total = u64::from(cx) + ((blen - x) as u64) * u64::from(UNIT);
                 if total < best_total {
@@ -1189,10 +1300,26 @@ fn encode_l6_with<K: LcpKernel>(
         return write_small(src, codebook, dst);
     }
 
-    let book = match codebook {
-        HeavyCodebook::S => &BOOK_S,
-        HeavyCodebook::A => &BOOK_A,
+    match codebook {
+        HeavyCodebook::S => encode_l6_book::<false, K>(src, dst, scratch, kernel),
+        HeavyCodebook::A => encode_l6_book::<true, K>(src, dst, scratch, kernel),
+    }
+}
+
+#[inline(always)]
+fn encode_l6_book<const IS_BOOK_A: bool, K: LcpKernel>(
+    src: &[u8],
+    dst: &mut [u8],
+    scratch: &mut HeavyEncodeScratch,
+    kernel: K,
+) -> Result<usize, Error> {
+    let src_len = src.len();
+    let codebook = if IS_BOOK_A {
+        HeavyCodebook::A
+    } else {
+        HeavyCodebook::S
     };
+    let book: &'static ParseBook = if IS_BOOK_A { &BOOK_A } else { &BOOK_S };
 
     let mut writer = HeavyWriter::new(dst, src_len, codebook)?;
     let match_end_limit = src_len - LITERAL_SUFFIX_MIN;
@@ -1216,7 +1343,7 @@ fn encode_l6_with<K: LcpKernel>(
                 match_end_limit,
             };
             scratch.find_block_matches(src, span, book.has_window, &kernel);
-            scratch.parse_block(src, span, book, rep, &kernel);
+            scratch.parse_block::<IS_BOOK_A, K>(src, span, rep, &kernel);
             let next_rep = writer.emit_block_rev(&src[bs..be], &scratch.block_tokens, true)?;
             rep = next_rep.unwrap_or(0) as u32;
             bs += BLOCK_SIZE;
@@ -1561,6 +1688,43 @@ mod tests {
             warmed_caps,
             "unexpected scratch reallocation when reusing HeavyEncodeScratch"
         );
+    }
+
+    #[cfg(feature = "simd")]
+    #[test]
+    fn simd_mismatch48_matches_scalar_oracle() {
+        let level = fearless_simd::Level::new();
+        fearless_simd::dispatch!(level, simd => {
+            let a = [0x3Cu8; 48];
+            assert_eq!(crate::simd::mismatch48(simd, &a, &a), 0);
+            for pos in 0..48 {
+                let mut b = a;
+                b[pos] ^= 0x01;
+                assert_eq!(crate::simd::mismatch48(simd, &a, &b), 1u64 << pos);
+                b[pos] = a[pos] ^ 0x80;
+                assert_eq!(crate::simd::mismatch48(simd, &a, &b), 1u64 << pos);
+            }
+            let mut x = 0x1234_5678_9ABC_DEF0u64;
+            for _ in 0..256 {
+                let mut pa = [0u8; 48];
+                let mut pb = [0u8; 48];
+                for i in 0..48 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    pa[i] = (x & 0xff) as u8;
+                    pb[i] = if (x >> 8) & 3 == 0 {
+                        pa[i] ^ (((x >> 16) as u8) | 1)
+                    } else {
+                        pa[i]
+                    };
+                }
+                assert_eq!(
+                    crate::simd::mismatch48(simd, &pa, &pb),
+                    mismatch48(&pa, &pb)
+                );
+            }
+        });
     }
 
     #[cfg(feature = "simd")]

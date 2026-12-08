@@ -165,6 +165,26 @@ pub(crate) trait LcpKernel {
     fn load_query(&self, query: &[u8; 32]) -> Self::Query;
     fn lcp32_loaded(&self, query: Self::Query, cand: &[u8; 32]) -> usize;
     fn lcp32(&self, a: &[u8; 32], b: &[u8; 32]) -> usize;
+    fn mismatch48(&self, a: &[u8; 48], b: &[u8; 48]) -> u64;
+}
+
+/// Scalar SWAR 48-byte mismatch mask: bit `i` (`0..48`) is set iff `a[i] != b[i]`.
+#[inline(always)]
+pub(crate) fn mismatch48_scalar(a: &[u8; 48], b: &[u8; 48]) -> u64 {
+    const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const GATHER: u64 = 0x0102_0408_1020_4080;
+    let mut m = 0u64;
+    let mut j = 0usize;
+    while j < 6 {
+        let off = 8 * j;
+        let va = u64::from_le_bytes(a[off..off + 8].try_into().unwrap());
+        let vb = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+        let x = va ^ vb;
+        let hi = (((x & LOW7) + LOW7) | x) & !LOW7;
+        m |= (((hi >> 7).wrapping_mul(GATHER)) >> 56) << off;
+        j += 1;
+    }
+    m
 }
 
 pub(crate) struct ScalarLcp;
@@ -185,6 +205,11 @@ impl LcpKernel for ScalarLcp {
     #[inline(always)]
     fn lcp32(&self, a: &[u8; 32], b: &[u8; 32]) -> usize {
         lcp32_scalar(a, b)
+    }
+
+    #[inline(always)]
+    fn mismatch48(&self, a: &[u8; 48], b: &[u8; 48]) -> u64 {
+        mismatch48_scalar(a, b)
     }
 }
 
@@ -209,5 +234,10 @@ impl<S: fearless_simd::Simd> LcpKernel for SimdLcp<S> {
     #[inline(always)]
     fn lcp32(&self, a: &[u8; 32], b: &[u8; 32]) -> usize {
         crate::simd::lcp32(self.0, a, b)
+    }
+
+    #[inline(always)]
+    fn mismatch48(&self, a: &[u8; 48], b: &[u8; 48]) -> u64 {
+        crate::simd::mismatch48(self.0, a, b)
     }
 }

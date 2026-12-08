@@ -71,6 +71,21 @@ pub fn lcp32_loaded<S: Simd>(simd: S, query: u8x32<S>, cand: &[u8; 32]) -> usize
     (!eq_mask).trailing_zeros() as usize
 }
 
+/// Vectorized 48-byte mismatch bitmask: bit `i` (`0..48`) is set iff `a[i] != b[i]`.
+///
+/// Upper 16 bits (`48..64`) are always zero.
+/// Must remain bit-for-bit identical to scalar `mismatch48`.
+#[inline(always)]
+pub fn mismatch48<S: Simd>(simd: S, a: &[u8; 48], b: &[u8; 48]) -> u64 {
+    let a0 = u8x32::from_slice(simd, &a[..32]);
+    let b0 = u8x32::from_slice(simd, &b[..32]);
+    let eq0 = a0.simd_eq(b0).to_bitmask() as u32;
+    let a1 = u8x16::from_slice(simd, &a[32..48]);
+    let b1 = u8x16::from_slice(simd, &b[32..48]);
+    let eq1 = a1.simd_eq(b1).to_bitmask() as u16;
+    u64::from(!eq0) | (u64::from(!eq1) << 32)
+}
+
 #[cfg(feature = "alloc")]
 mod delta {
     use super::*;
