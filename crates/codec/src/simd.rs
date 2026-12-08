@@ -1593,6 +1593,62 @@ mod offset_merge {
 #[cfg(feature = "alloc")]
 pub use offset_merge::merge_offsets_with_scratch;
 
+#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+mod huffman_x86 {
+    use fearless_simd::Level;
+
+    use crate::entropy::huffman::{
+        PAYLOAD_SPLIT, TABLE_SIZE, decode_rounds_interleaved_body,
+    };
+
+    fearless_simd::kernel!(
+        /// AVX2/BMI2/LZCNT-enabled 12-way interleaved Huffman round decoder.
+        ///
+        /// Running under `Avx2` compiles `b >>= e & 0x3F` to 1-uop `shrx` (removing
+        /// the x86 `%cl` register bottleneck) and `leading_zeros` to `lzcnt`.
+        fn huffman_decode_rounds_avx2(
+            _simd: Avx2,
+            work: &mut [u8],
+            payload: &[u8],
+            entries: &[u16; TABLE_SIZE],
+            p: &mut [usize; PAYLOAD_SPLIT],
+            bits: &mut [u64; PAYLOAD_SPLIT],
+        ) {
+            decode_rounds_interleaved_body(work, payload, entries, p, bits);
+        }
+    );
+
+    #[inline(never)]
+    fn huffman_decode_rounds_fallback(
+        work: &mut [u8],
+        payload: &[u8],
+        entries: &[u16; TABLE_SIZE],
+        p: &mut [usize; PAYLOAD_SPLIT],
+        bits: &mut [u64; PAYLOAD_SPLIT],
+    ) {
+        decode_rounds_interleaved_body(work, payload, entries, p, bits);
+    }
+
+    #[inline]
+    pub fn huffman_decode_rounds(
+        work: &mut [u8],
+        payload: &[u8],
+        entries: &[u16; TABLE_SIZE],
+        p: &mut [usize; PAYLOAD_SPLIT],
+        bits: &mut [u64; PAYLOAD_SPLIT],
+    ) {
+        let level = Level::new();
+        if let Some(avx2) = level.as_avx2() {
+            huffman_decode_rounds_avx2(avx2, work, payload, entries, p, bits);
+        } else {
+            huffman_decode_rounds_fallback(work, payload, entries, p, bits);
+        }
+    }
+}
+
+#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+pub use huffman_x86::huffman_decode_rounds;
+
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use fearless_simd::{Level, dispatch};

@@ -96,10 +96,10 @@ pub fn read_table(src: &[u8], lengths: &mut [u8; SYMBOL_CNT]) -> Result<usize, E
             if src.len() < FLAT_TABLE_SIZE {
                 return Err(Error::Corrupt(CorruptKind::InvalidHuffmanTable));
             }
-            for a in 0..(SYMBOL_CNT / 2) {
-                let b = src[1 + a];
-                lengths[2 * a] = b & 0x0F;
-                lengths[2 * a + 1] = b >> 4;
+            let packed: &[u8; SYMBOL_CNT / 2] = src[1..FLAT_TABLE_SIZE].try_into().unwrap();
+            for (dst_pair, &b) in lengths.as_chunks_mut::<2>().0.iter_mut().zip(packed.iter()) {
+                dst_pair[0] = b & 0x0F;
+                dst_pair[1] = b >> 4;
             }
             Ok(FLAT_TABLE_SIZE)
         }
@@ -107,10 +107,13 @@ pub fn read_table(src: &[u8], lengths: &mut [u8; SYMBOL_CNT]) -> Result<usize, E
             if src.len() < 1 + BITMAP_BYTES {
                 return Err(Error::Corrupt(CorruptKind::InvalidHuffmanTable));
             }
-            let bitmap = &src[1..1 + BITMAP_BYTES];
+            let bitmap: &[u8; BITMAP_BYTES] = src[1..1 + BITMAP_BYTES].try_into().unwrap();
+            let mut words = [0u64; 4];
             let mut present = 0usize;
-            for &byte in bitmap {
-                present += byte.count_ones() as usize;
+            for (w, chunk) in words.iter_mut().zip(bitmap.as_chunks::<8>().0) {
+                let word = u64::from_le_bytes(*chunk);
+                *w = word;
+                present += word.count_ones() as usize;
             }
             let nibble_bytes = present.div_ceil(2);
             let total = 1 + BITMAP_BYTES + nibble_bytes;
@@ -118,20 +121,24 @@ pub fn read_table(src: &[u8], lengths: &mut [u8; SYMBOL_CNT]) -> Result<usize, E
                 return Err(Error::Corrupt(CorruptKind::InvalidHuffmanTable));
             }
             let nibbles = &src[1 + BITMAP_BYTES..total];
+            let mut unpacked = [0u8; SYMBOL_CNT];
+            for (dst_pair, &b) in unpacked
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(nibbles.iter())
+            {
+                dst_pair[0] = b & 0x0F;
+                dst_pair[1] = b >> 4;
+            }
             lengths.fill(0);
             let mut nib_idx = 0usize;
-            for (byte_idx, &mask_byte) in bitmap.iter().enumerate() {
-                let mut m = mask_byte;
+            for (w_idx, &word) in words.iter().enumerate() {
+                let mut m = word;
+                let base = w_idx * 64;
                 while m != 0 {
                     let bit = m.trailing_zeros() as usize;
-                    let sym = byte_idx * 8 + bit;
-                    let packed = nibbles[nib_idx >> 1];
-                    let val = if (nib_idx & 1) == 0 {
-                        packed & 0x0F
-                    } else {
-                        packed >> 4
-                    };
-                    lengths[sym] = val;
+                    lengths[base + bit] = unpacked[nib_idx & (SYMBOL_CNT - 1)];
                     nib_idx += 1;
                     m &= m - 1;
                 }
@@ -202,6 +209,127 @@ pub fn build_table_scalar(
             }
         }
         code <<= 1;
+    }
+
+    Ok(())
+}
+
+/// Build the 2048-entry canonical lookup table using fixed depth-bucketing (`1..=11`)
+/// and power-of-two doubling fills.
+///
+/// Semantically identical to [`build_table_scalar`]: validates `l <= 11`, complete
+/// Kraft sum `== 2048` or singleton length-1 special case, ascending symbol tie order,
+/// and produces bit-for-bit identical 2048-entry decode tables.
+pub fn build_table_fast(
+    lengths: &[u8; SYMBOL_CNT],
+    table: &mut DecodeTable,
+) -> Result<(), Error> {
+    // Pass 1: 4-way unrolled length histogram (breaks STLF chains on runs of zeros)
+    // and branchless `l <= 11` validation (`hi_bits` catches `>= 16`, buckets `12..=15` catch `12..=15`).
+    let mut c0 = [0u16; 16];
+    let mut c1 = [0u16; 16];
+    let mut c2 = [0u16; 16];
+    let mut c3 = [0u16; 16];
+    let mut hi_bits = 0u8;
+    for chunk in lengths.as_chunks::<4>().0 {
+        let l0 = chunk[0];
+        let l1 = chunk[1];
+        let l2 = chunk[2];
+        let l3 = chunk[3];
+        hi_bits |= l0 | l1 | l2 | l3;
+        c0[(l0 & 15) as usize] += 1;
+        c1[(l1 & 15) as usize] += 1;
+        c2[(l2 & 15) as usize] += 1;
+        c3[(l3 & 15) as usize] += 1;
+    }
+    let too_long = (hi_bits & 0xF0) as u16
+        | c0[12] | c1[12] | c2[12] | c3[12]
+        | c0[13] | c1[13] | c2[13] | c3[13]
+        | c0[14] | c1[14] | c2[14] | c3[14]
+        | c0[15] | c1[15] | c2[15] | c3[15];
+    if too_long != 0 {
+        return Err(Error::Corrupt(CorruptKind::InvalidHuffmanTable));
+    }
+
+    // Prefix offsets for buckets `1..=11` and Kraft sum check.
+    let mut start = [0u16; MAX_CODE_LEN + 2];
+    let mut kraft = 0u32;
+    let mut total = 0u16;
+    for l in 1..=MAX_CODE_LEN {
+        let cnt = (c0[l] + c1[l] + c2[l] + c3[l]) as u32;
+        kraft += cnt << (MAX_CODE_LEN - l);
+        start[l] = total;
+        total += cnt as u16;
+    }
+    start[MAX_CODE_LEN + 1] = total;
+
+    if kraft != TABLE_SIZE as u32 {
+        // Singleton length-1 special case (`total == 1 && counts[1] == 1`).
+        if total == 1 && start[2] == 1 {
+            let single_sym = lengths.iter().position(|&l| l == 1).unwrap() as u16;
+            table.entries.fill((single_sym << 8) | 1);
+            return Ok(());
+        }
+        return Err(Error::Corrupt(CorruptKind::InvalidHuffmanTable));
+    }
+
+    // Pass 2: scatter active `(symbol << 8) | length` entries into depth buckets in
+    // ascending symbol order. `u64 == 0` fast-skips 8 absent symbols at once; within
+    // non-zero words, absent symbols (`l == 0`) scatter harmlessly into `order[256..512]`
+    // so there are no per-byte branches.
+    let mut cursor = [0u16; 16];
+    cursor[0] = SYMBOL_CNT as u16;
+    cursor[1..=MAX_CODE_LEN].copy_from_slice(&start[1..=MAX_CODE_LEN]);
+    let mut order = [0u16; SYMBOL_CNT * 2];
+    for (w_idx, chunk) in lengths.as_chunks::<8>().0.iter().enumerate() {
+        if u64::from_le_bytes(*chunk) == 0 {
+            continue;
+        }
+        let base = w_idx * 8;
+        for (k, &l_byte) in chunk.iter().enumerate() {
+            let l = (l_byte & 15) as usize;
+            let pos = cursor[l] as usize;
+            cursor[l] = (pos + 1) as u16;
+            order[pos & (SYMBOL_CNT * 2 - 1)] = (((base + k) as u16) << 8) | (l as u16);
+        }
+    }
+
+    // Pass 3: grow the 2048-entry table by power-of-two doubling. At depth `l`,
+    // `entries[0..2^(l-1)]` already replicates every shorter code, so copying it into
+    // `entries[2^(l-1)..2^l]` extends all shorter codes before placing each length-`l`
+    // entry once at its bit-reversed `l`-bit slot.
+    let entries = &mut table.entries;
+    let mut i = 0usize;
+    let mut code = 0usize;
+    let mut size = 1usize;
+    for l in 1..=MAX_CODE_LEN {
+        if i > 0 {
+            let (lo, hi) = entries[..size * 2].split_at_mut(size);
+            if size >= 16 {
+                for (dst_c, src_c) in hi
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(lo.as_chunks::<16>().0)
+                {
+                    *dst_c = *src_c;
+                }
+            } else {
+                for (d, &s) in hi.iter_mut().zip(lo.iter()) {
+                    *d = s;
+                }
+            }
+        }
+        size <<= 1;
+        code <<= 1;
+        let end_l = start[l + 1] as usize;
+        let shift = MAX_CODE_LEN - l;
+        while i < end_l {
+            let rev = (REVERSE_11[code & (TABLE_SIZE - 1)] as usize) >> shift;
+            entries[rev & (TABLE_SIZE - 1)] = order[i & (SYMBOL_CNT - 1)];
+            code += 1;
+            i += 1;
+        }
     }
 
     Ok(())
@@ -310,69 +438,133 @@ fn load_checked_u64(bytes: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-#[inline(never)]
-fn decode_rounds_interleaved(
-    out: &mut [u8],
-    mut out_pos: usize,
-    rounds: usize,
+#[inline(always)]
+pub(crate) fn decode_rounds_interleaved_body(
+    work: &mut [u8],
     payload: &[u8],
     entries: &[u16; TABLE_SIZE],
     p: &mut [usize; PAYLOAD_SPLIT],
     bits: &mut [u64; PAYLOAD_SPLIT],
-) -> usize {
-    for _ in 0..rounds {
-        out_pos -= ROUND_SIZE;
-        let chunk: &mut [u8; ROUND_SIZE] = (&mut out[out_pos..out_pos + ROUND_SIZE])
-            .try_into()
-            .unwrap();
-        // Walk the 12 bit strings in 3 independent groups of 4 so only 4 bit-buffers
-        // remain live in registers at once while OOO execution overlaps consecutive groups.
-        for g in [0usize, 4, 8] {
-            let mut b0 = bits[g];
-            let mut b1 = bits[g + 1];
-            let mut b2 = bits[g + 2];
-            let mut b3 = bits[g + 3];
+) {
+    debug_assert!(payload.len() >= 8);
+    let p_lim = payload.len() - 8;
+
+    macro_rules! load8_clamped {
+        ($off:expr) => {{
+            debug_assert!($off <= p_lim);
+            let off = $off.min(p_lim);
+            let arr: [u8; 8] = payload[off..off + 8].try_into().unwrap();
+            u64::from_le_bytes(arr)
+        }};
+    }
+
+    macro_rules! decode_group6 {
+        ($chunk:expr, $g:literal) => {{
+            let mut b0 = bits[$g];
+            let mut b1 = bits[$g + 1];
+            let mut b2 = bits[$g + 2];
+            let mut b3 = bits[$g + 3];
+            let mut b4 = bits[$g + 4];
+            let mut b5 = bits[$g + 5];
 
             for r in 0..SYMBOLS_PER_REFILL {
-                let base = ROUND_SIZE - 1 - (r * PAYLOAD_SPLIT + g);
+                let base = ROUND_SIZE - 1 - (r * PAYLOAD_SPLIT + $g);
                 let e0 = entries[(b0 & TABLE_MASK) as usize];
                 let e1 = entries[(b1 & TABLE_MASK) as usize];
                 let e2 = entries[(b2 & TABLE_MASK) as usize];
                 let e3 = entries[(b3 & TABLE_MASK) as usize];
+                let e4 = entries[(b4 & TABLE_MASK) as usize];
+                let e5 = entries[(b5 & TABLE_MASK) as usize];
 
-                b0 >>= e0 & 0x0F;
-                b1 >>= e1 & 0x0F;
-                b2 >>= e2 & 0x0F;
-                b3 >>= e3 & 0x0F;
+                // Every valid table entry has `code_len in 1..=11`, so bits 4..8 are 0
+                // and `e & 0x3F == e & 0x0F`, letting x86-64 elide the shift-count mask.
+                b0 >>= e0 & 0x3F;
+                b1 >>= e1 & 0x3F;
+                b2 >>= e2 & 0x3F;
+                b3 >>= e3 & 0x3F;
+                b4 >>= e4 & 0x3F;
+                b5 >>= e5 & 0x3F;
 
-                chunk[base] = (e0 >> 8) as u8;
-                chunk[base - 1] = (e1 >> 8) as u8;
-                chunk[base - 2] = (e2 >> 8) as u8;
-                chunk[base - 3] = (e3 >> 8) as u8;
+                // Overlapping 2-byte stores for the first 5 streams write `(len, sym)` in LE
+                // order so `sym` lands at `base - k` and `len` lands on `base - k - 1`, which
+                // is immediately overwritten by the next stream.
+                $chunk[base - 1..base + 1].copy_from_slice(&e0.to_le_bytes());
+                $chunk[base - 2..base].copy_from_slice(&e1.to_le_bytes());
+                $chunk[base - 3..base - 1].copy_from_slice(&e2.to_le_bytes());
+                $chunk[base - 4..base - 2].copy_from_slice(&e3.to_le_bytes());
+                $chunk[base - 5..base - 3].copy_from_slice(&e4.to_le_bytes());
+                $chunk[base - 5] = (e5 >> 8) as u8;
             }
 
             let lz0 = b0.leading_zeros() as usize;
             let lz1 = b1.leading_zeros() as usize;
             let lz2 = b2.leading_zeros() as usize;
             let lz3 = b3.leading_zeros() as usize;
+            let lz4 = b4.leading_zeros() as usize;
+            let lz5 = b5.leading_zeros() as usize;
 
-            let p0 = p[g] + (lz0 >> 3);
-            let p1 = p[g + 1] + (lz1 >> 3);
-            let p2 = p[g + 2] + (lz2 >> 3);
-            let p3 = p[g + 3] + (lz3 >> 3);
+            let p0 = p[$g] + (lz0 >> 3);
+            let p1 = p[$g + 1] + (lz1 >> 3);
+            let p2 = p[$g + 2] + (lz2 >> 3);
+            let p3 = p[$g + 3] + (lz3 >> 3);
+            let p4 = p[$g + 4] + (lz4 >> 3);
+            let p5 = p[$g + 5] + (lz5 >> 3);
 
-            p[g] = p0;
-            p[g + 1] = p1;
-            p[g + 2] = p2;
-            p[g + 3] = p3;
+            p[$g] = p0;
+            p[$g + 1] = p1;
+            p[$g + 2] = p2;
+            p[$g + 3] = p3;
+            p[$g + 4] = p4;
+            p[$g + 5] = p5;
 
-            bits[g] = (load_u64_le(payload, p0) | MARKER) >> (lz0 & 7);
-            bits[g + 1] = (load_u64_le(payload, p1) | MARKER) >> (lz1 & 7);
-            bits[g + 2] = (load_u64_le(payload, p2) | MARKER) >> (lz2 & 7);
-            bits[g + 3] = (load_u64_le(payload, p3) | MARKER) >> (lz3 & 7);
-        }
+            bits[$g] = (load8_clamped!(p0) | MARKER) >> (lz0 & 7);
+            bits[$g + 1] = (load8_clamped!(p1) | MARKER) >> (lz1 & 7);
+            bits[$g + 2] = (load8_clamped!(p2) | MARKER) >> (lz2 & 7);
+            bits[$g + 3] = (load8_clamped!(p3) | MARKER) >> (lz3 & 7);
+            bits[$g + 4] = (load8_clamped!(p4) | MARKER) >> (lz4 & 7);
+            bits[$g + 5] = (load8_clamped!(p5) | MARKER) >> (lz5 & 7);
+        }};
     }
-    out_pos
+
+    for chunk in work.as_chunks_mut::<ROUND_SIZE>().0.iter_mut().rev() {
+        decode_group6!(chunk, 0);
+        decode_group6!(chunk, 6);
+    }
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline(never)]
+fn decode_rounds_interleaved_portable(
+    work: &mut [u8],
+    payload: &[u8],
+    entries: &[u16; TABLE_SIZE],
+    p: &mut [usize; PAYLOAD_SPLIT],
+    bits: &mut [u64; PAYLOAD_SPLIT],
+) {
+    decode_rounds_interleaved_body(work, payload, entries, p, bits);
+}
+
+#[inline]
+fn decode_rounds_interleaved(
+    out: &mut [u8],
+    out_pos: usize,
+    rounds: usize,
+    payload: &[u8],
+    entries: &[u16; TABLE_SIZE],
+    p: &mut [usize; PAYLOAD_SPLIT],
+    bits: &mut [u64; PAYLOAD_SPLIT],
+) -> usize {
+    let next_pos = out_pos - rounds * ROUND_SIZE;
+    let work = &mut out[next_pos..out_pos];
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        crate::simd::huffman_decode_rounds(work, payload, entries, p, bits);
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    {
+        decode_rounds_interleaved_portable(work, payload, entries, p, bits);
+    }
+    next_pos
 }
 
 /// Fast 12-way interleaved 64-bit Huffman bit-string decoder with checked scalar tail.
@@ -477,7 +669,7 @@ pub fn decode_fast(out: &mut [u8], src: &[u8], table: &mut DecodeTable) -> Resul
     debug_assert!(!out.is_empty());
     let mut lengths = [0u8; SYMBOL_CNT];
     let table_bytes = read_table(src, &mut lengths)?;
-    build_table_scalar(&lengths, table)?;
+    build_table_fast(&lengths, table)?;
     decode_streams_fast(out, &src[table_bytes..], table)
 }
 
@@ -711,5 +903,163 @@ mod tests {
         decode_streams_fast(&mut out_f, &payload, &s_tbl).unwrap();
         assert_eq!(out_f, out_s);
         assert!(out_f.iter().all(|&b| b == 0x77));
+    }
+
+    #[test]
+    fn build_table_fast_matches_scalar_oracle_across_valid_and_invalid_tables() {
+        let mut tbl_s = DecodeTable::new();
+        let mut tbl_f = DecodeTable::new();
+
+        // 1. All 256 singleton length-1 tables + bad singleton lengths (2..=255).
+        for sym in 0..SYMBOL_CNT {
+            let mut lengths = [0u8; SYMBOL_CNT];
+            lengths[sym] = 1;
+            tbl_s.entries.fill(0xAAAA);
+            tbl_f.entries.fill(0x5555);
+            assert_eq!(build_table_scalar(&lengths, &mut tbl_s), Ok(()));
+            assert_eq!(build_table_fast(&lengths, &mut tbl_f), Ok(()));
+            assert_eq!(tbl_f.entries, tbl_s.entries, "singleton sym={sym}");
+        }
+        for bad_len in [2u8, 3, 11, 12, 15, 16, 17, 127, 255] {
+            let mut lengths = [0u8; SYMBOL_CNT];
+            lengths[42] = bad_len;
+            assert_eq!(
+                build_table_fast(&lengths, &mut tbl_f),
+                build_table_scalar(&lengths, &mut tbl_s),
+                "bad singleton len={bad_len}"
+            );
+            assert!(build_table_fast(&lengths, &mut tbl_f).is_err());
+        }
+
+        // 2. Structured edge trees: 2-symbol len=1, uniform 256 len=8, skewed 1..=11, min_depth > 1.
+        let mut structured: Vec<[u8; SYMBOL_CNT]> = Vec::new();
+        {
+            let mut l = [0u8; SYMBOL_CNT];
+            l[0] = 1;
+            l[255] = 1;
+            structured.push(l);
+        }
+        structured.push([8u8; SYMBOL_CNT]);
+        {
+            let mut l = [0u8; SYMBOL_CNT];
+            for i in 0..11 {
+                l[i * 17] = (i + 1) as u8;
+            }
+            l[250] = 11;
+            structured.push(l);
+        }
+        {
+            // All codes at length 4 (16 symbols) -> min_len = 4, max_len = 4.
+            let mut l = [0u8; SYMBOL_CNT];
+            for i in 0..16 {
+                l[i * 15 + 3] = 4;
+            }
+            structured.push(l);
+        }
+        {
+            // All codes at length 6 or 7 (32 at len 6, 64 at len 7 -> 32*32 + 64*16 = 2048).
+            let mut l = [0u8; SYMBOL_CNT];
+            for i in 0..32 {
+                l[i * 2] = 6;
+            }
+            for i in 0..64 {
+                l[128 + i * 2] = 7;
+            }
+            structured.push(l);
+        }
+        for (idx, lengths) in structured.iter().enumerate() {
+            tbl_s.entries.fill(0xDEAD);
+            tbl_f.entries.fill(0xBEEF);
+            assert_eq!(build_table_scalar(lengths, &mut tbl_s), Ok(()));
+            assert_eq!(build_table_fast(lengths, &mut tbl_f), Ok(()));
+            assert_eq!(tbl_f.entries, tbl_s.entries, "structured case {idx}");
+        }
+
+        // 3. 300 randomized valid complete canonical trees (depths 1..=11) + sparse/flat read_table roundtrip.
+        let mut seed = 0x1234_5678u64;
+        let mut rnd = || -> usize {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize
+        };
+        for trial in 0..300usize {
+            // Start with 1 leaf at depth 0, split until 2..=256 leaves with max depth <= 11.
+            let target_leaves = 2 + (rnd() % 255);
+            let mut depths = vec![0u8];
+            while depths.len() < target_leaves {
+                let candidates: Vec<usize> = depths
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &d)| (d as usize) < MAX_CODE_LEN)
+                    .map(|(i, _)| i)
+                    .collect();
+                if candidates.is_empty() {
+                    break;
+                }
+                let pick = candidates[rnd() % candidates.len()];
+                let d = depths[pick] + 1;
+                depths[pick] = d;
+                depths.push(d);
+            }
+            // Assign to distinct random symbols via Fisher-Yates prefix.
+            let mut perm: [u8; SYMBOL_CNT] = core::array::from_fn(|i| i as u8);
+            for i in 0..depths.len() {
+                let j = i + (rnd() % (SYMBOL_CNT - i));
+                perm.swap(i, j);
+            }
+            let mut lengths = [0u8; SYMBOL_CNT];
+            let mut present = Vec::with_capacity(depths.len());
+            for (&sym, &d) in perm.iter().zip(depths.iter()) {
+                lengths[sym as usize] = d;
+                present.push((sym, d));
+            }
+
+            // Roundtrip through sparse and flat table encodings.
+            let sparse = build_sparse_table(&present);
+            let mut parsed_sparse = [0xFFu8; SYMBOL_CNT];
+            assert_eq!(read_table(&sparse, &mut parsed_sparse), Ok(sparse.len()));
+            assert_eq!(parsed_sparse, lengths, "sparse read_table trial {trial}");
+
+            let mut flat = Vec::with_capacity(FLAT_TABLE_SIZE);
+            flat.push(TABLE_FLAT);
+            for pair in lengths.as_chunks::<2>().0 {
+                flat.push((pair[0] & 0x0F) | ((pair[1] & 0x0F) << 4));
+            }
+            let mut parsed_flat = [0xFFu8; SYMBOL_CNT];
+            assert_eq!(read_table(&flat, &mut parsed_flat), Ok(FLAT_TABLE_SIZE));
+            assert_eq!(parsed_flat, lengths, "flat read_table trial {trial}");
+
+            tbl_s.entries.fill(0xCAFE);
+            tbl_f.entries.fill(0xBABE);
+            assert_eq!(build_table_scalar(&lengths, &mut tbl_s), Ok(()));
+            assert_eq!(build_table_fast(&lengths, &mut tbl_f), Ok(()));
+            assert_eq!(tbl_f.entries, tbl_s.entries, "random tree trial {trial}");
+
+            // Mutate one symbol length to make the table invalid (under/over Kraft or > 11).
+            let mut bad = lengths;
+            let sym = rnd() % SYMBOL_CNT;
+            bad[sym] = match trial % 4 {
+                0 => 12,
+                1 => 16,
+                2 => 255,
+                _ => bad[sym].wrapping_add(1) % 12,
+            };
+            let res_s = build_table_scalar(&bad, &mut tbl_s);
+            let res_f = build_table_fast(&bad, &mut tbl_f);
+            assert_eq!(res_f.is_ok(), res_s.is_ok(), "mutated trial {trial}");
+            if res_f.is_ok() {
+                assert_eq!(tbl_f.entries, tbl_s.entries, "mutated valid trial {trial}");
+            }
+        }
+
+        // 4. All-zero table rejected by both.
+        let zeros = [0u8; SYMBOL_CNT];
+        assert_eq!(
+            build_table_fast(&zeros, &mut tbl_f),
+            Err(Error::Corrupt(CorruptKind::InvalidHuffmanTable))
+        );
+        assert_eq!(
+            build_table_scalar(&zeros, &mut tbl_s),
+            Err(Error::Corrupt(CorruptKind::InvalidHuffmanTable))
+        );
     }
 }
