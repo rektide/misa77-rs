@@ -19,8 +19,123 @@ pub const BLOCK_HEADER_SIZE: usize = 9;
 
 const DEC_LITERAL_COPY: usize = HEAVY_DEC_LITERAL_COPY;
 const VECTOR_WIDTH: usize = HEAVY_MAX_SMALL_LEN;
-const OFFSET_LOAD: usize = 4;
-const MAX_SMALL_OUT: usize = DEC_LITERAL_COPY + VECTOR_WIDTH;
+const GROUP_TOKS: usize = 4;
+// Sized to KnownBits domains for a 4-small-token batch:
+// - ob = (p >> 32) & 0x3 <= 3: 3*3 + 4 = 13 <= 16
+// - lit = (p >> 40) & 0x1F <= 31: 3*31 + 16 = 109 <= 112
+// - lit + len <= 31 + 63 = 94: 4*94 = 376
+const GROUP_OFF_WIN: usize = 16;
+const GROUP_LIT_WIN: usize = 112;
+const GROUP_OUT_SLACK: usize = 376;
+
+/// Packed 64-bit fast-decode table derived at compile time from a Heavy codebook.
+///
+/// Layout of `pack[c]`:
+/// - bits  0..31: little-endian offset mask (`0`, `0xFF`, `0xFFFF`, `0xFF_FFFF`)
+/// - bit      31: big-token flag (`1` iff `lit > 16 || len > 32`; tested via `(p as i32) < 0`)
+/// - bits 32..39: offset byte count `ob` (`0..=3`, always `0` for big tokens)
+/// - bits 40..47: small-token literal length (`0..=16`)
+/// - bits 48..55: small-token match length (`0..=32`)
+#[repr(C, align(64))]
+struct HeavyPackTables {
+    pack: [u64; 256],
+    full_lit: [u32; 256],
+    full_len: [u32; 256],
+}
+
+impl HeavyPackTables {
+    const fn from_codebook(cb: &[crate::codebook::HeavyEntry; 256]) -> Self {
+        let mut pack = [0u64; 256];
+        let mut full_lit = [0u32; 256];
+        let mut full_len = [0u32; 256];
+        let mut c = 0usize;
+        while c < 256 {
+            let e = cb[c];
+            let ob = e.kind.offset_bytes();
+            let big = e.is_big();
+            let mask = ((1u64 << (8 * ob)) - 1) as u32;
+            if big {
+                // Invariant verified at compile time: every big token has ob == 0,
+                // is strictly literal-only or match-only, and has a multiple-of-32 length.
+                assert!(ob == 0);
+                assert!((e.lit == 0) != (e.len == 0));
+                assert!(e.lit % 32 == 0 && e.len % 32 == 0);
+                pack[c] = 1u64 << 31;
+            } else {
+                assert!(e.lit <= HEAVY_DEC_LITERAL_COPY as u32);
+                assert!(e.len <= HEAVY_MAX_SMALL_LEN as u32);
+                assert!(ob <= 3);
+                assert!((mask != 0) == (ob != 0));
+                pack[c] = (mask as u64)
+                    | ((ob as u64) << 32)
+                    | ((e.lit as u64) << 40)
+                    | ((e.len as u64) << 48);
+            }
+            full_lit[c] = e.lit;
+            full_len[c] = e.len;
+            c += 1;
+        }
+        Self {
+            pack,
+            full_lit,
+            full_len,
+        }
+    }
+}
+
+static PACK_A: HeavyPackTables = HeavyPackTables::from_codebook(codebook_for(HeavyCodebook::A));
+static PACK_S: HeavyPackTables = HeavyPackTables::from_codebook(codebook_for(HeavyCodebook::S));
+
+trait CopyKernel: Copy {
+    fn copy16(self, src: &[u8; 16], dst: &mut [u8; 16]);
+    fn copy32(self, src: &[u8; 32], dst: &mut [u8; 32]);
+    fn copy32_within(self, buf: &mut [u8], src_off: usize, dst_off: usize);
+}
+
+#[cfg(not(feature = "simd"))]
+#[derive(Copy, Clone)]
+struct ScalarCopy;
+
+#[cfg(not(feature = "simd"))]
+impl CopyKernel for ScalarCopy {
+    #[inline(always)]
+    fn copy16(self, src: &[u8; 16], dst: &mut [u8; 16]) {
+        *dst = *src;
+    }
+
+    #[inline(always)]
+    fn copy32(self, src: &[u8; 32], dst: &mut [u8; 32]) {
+        *dst = *src;
+    }
+
+    #[inline(always)]
+    fn copy32_within(self, buf: &mut [u8], src_off: usize, dst_off: usize) {
+        let chunk: [u8; 32] = buf[src_off..src_off + 32].try_into().unwrap();
+        buf[dst_off..dst_off + 32].copy_from_slice(&chunk);
+    }
+}
+
+#[cfg(feature = "simd")]
+#[derive(Copy, Clone)]
+struct SimdCopy<S: fearless_simd::Simd>(S);
+
+#[cfg(feature = "simd")]
+impl<S: fearless_simd::Simd> CopyKernel for SimdCopy<S> {
+    #[inline(always)]
+    fn copy16(self, src: &[u8; 16], dst: &mut [u8; 16]) {
+        crate::simd::copy16(self.0, src, dst);
+    }
+
+    #[inline(always)]
+    fn copy32(self, src: &[u8; 32], dst: &mut [u8; 32]) {
+        crate::simd::copy32(self.0, src, dst);
+    }
+
+    #[inline(always)]
+    fn copy32_within(self, buf: &mut [u8], src_off: usize, dst_off: usize) {
+        crate::simd::copy32_within(self.0, buf, src_off, dst_off);
+    }
+}
 
 /// Non-timed structural statistics for a valid Heavy stream (`misa77 inspect`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -62,12 +177,6 @@ pub fn decode_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
 }
 
 #[inline(always)]
-fn copy16(src: &[u8], s_off: usize, dst: &mut [u8], d_off: usize) {
-    let chunk: [u8; 16] = src[s_off..s_off + 16].try_into().unwrap();
-    dst[d_off..d_off + 16].copy_from_slice(&chunk);
-}
-
-#[inline(always)]
 fn copy_match32(dst: &mut [u8], out: usize, dist: usize) {
     let src_start = out - dist;
     let chunk: [u8; 32] = dst[src_start..src_start + 32].try_into().unwrap();
@@ -83,6 +192,106 @@ fn copy_match_big(dst: &mut [u8], out: usize, dist: usize, len: usize) {
         }
     } else {
         copy_match_overlap(dst, out, dist, len);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn copy_big_match_slow(dst: &mut [u8], out: usize, dis: usize, blen: usize) {
+    if dis >= blen {
+        dst.copy_within(out - dis..out - dis + blen, out);
+    } else {
+        copy_match_overlap(dst, out, dis, blen);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn copy_big_lit_slow(src: &[u8], dst: &mut [u8], lp: usize, out: usize, blit: usize) {
+    dst[out..out + blit].copy_from_slice(&src[lp..lp + blit]);
+}
+
+#[inline(always)]
+fn copy_big_match_fast<K: CopyKernel>(
+    dst: &mut [u8],
+    out: usize,
+    dis: usize,
+    blen: usize,
+    kernel: K,
+) {
+    if blen == 64 {
+        let end = out + 64;
+        if dis >= 64 {
+            let (hist, cur) = dst[..end].split_at_mut(out);
+            let tail = &hist[hist.len() - dis..];
+            let src64: &[u8; 64] = tail[..64].try_into().unwrap();
+            let dst64: &mut [u8; 64] = cur.try_into().unwrap();
+            kernel.copy32(
+                src64[..32].try_into().unwrap(),
+                (&mut dst64[..32]).try_into().unwrap(),
+            );
+            kernel.copy32(
+                src64[32..64].try_into().unwrap(),
+                (&mut dst64[32..64]).try_into().unwrap(),
+            );
+        } else {
+            let work = &mut dst[..end];
+            kernel.copy32_within(work, out - dis, out);
+            kernel.copy32_within(work, out + 32 - dis, out + 32);
+        }
+    } else if blen == 128 && dis >= 128 {
+        let (hist, cur) = dst[..out + 128].split_at_mut(out);
+        let tail = &hist[hist.len() - dis..];
+        let src128: &[u8; 128] = tail[..128].try_into().unwrap();
+        let dst128: &mut [u8; 128] = cur.try_into().unwrap();
+        kernel.copy32(
+            src128[..32].try_into().unwrap(),
+            (&mut dst128[..32]).try_into().unwrap(),
+        );
+        kernel.copy32(
+            src128[32..64].try_into().unwrap(),
+            (&mut dst128[32..64]).try_into().unwrap(),
+        );
+        kernel.copy32(
+            src128[64..96].try_into().unwrap(),
+            (&mut dst128[64..96]).try_into().unwrap(),
+        );
+        kernel.copy32(
+            src128[96..128].try_into().unwrap(),
+            (&mut dst128[96..128]).try_into().unwrap(),
+        );
+    } else {
+        copy_big_match_slow(dst, out, dis, blen);
+    }
+}
+
+#[inline(always)]
+fn copy_big_lit_fast<K: CopyKernel>(
+    src: &[u8],
+    dst: &mut [u8],
+    lp: usize,
+    out: usize,
+    blit: usize,
+    kernel: K,
+) {
+    if blit == 32 {
+        kernel.copy32(
+            src[lp..lp + 32].try_into().unwrap(),
+            (&mut dst[out..out + 32]).try_into().unwrap(),
+        );
+    } else if blit == 64 {
+        let s64: &[u8; 64] = src[lp..lp + 64].try_into().unwrap();
+        let d64: &mut [u8; 64] = (&mut dst[out..out + 64]).try_into().unwrap();
+        kernel.copy32(
+            s64[..32].try_into().unwrap(),
+            (&mut d64[..32]).try_into().unwrap(),
+        );
+        kernel.copy32(
+            s64[32..64].try_into().unwrap(),
+            (&mut d64[32..64]).try_into().unwrap(),
+        );
+    } else {
+        copy_big_lit_slow(src, dst, lp, out, blit);
     }
 }
 
@@ -143,12 +352,11 @@ fn decode_exact_step(
     Ok(())
 }
 
-#[inline(never)]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn decode_fast_block(
+fn decode_fast_block_with<const IS_TABLE_S: bool, K: CopyKernel>(
     src: &[u8],
     dst: &mut [u8],
-    tables: &DecodeTables,
     mut cp: usize,
     cp_end: usize,
     mut op: usize,
@@ -158,104 +366,212 @@ fn decode_fast_block(
     mut out: usize,
     out_lim: usize,
     mut repeat_v: Option<usize>,
+    kernel: K,
 ) -> Result<(usize, Option<usize>), Error> {
-    let src_len = src.len();
+    let tables = if IS_TABLE_S {
+        tables_for(HeavyCodebook::S)
+    } else {
+        tables_for(HeavyCodebook::A)
+    };
+    let pack = if IS_TABLE_S { &PACK_S } else { &PACK_A };
     let n = dst.len();
 
-    while cp < cp_end {
-        if lp > lp_end || op > op_end {
-            return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+    // Advance with exact step until repeat distance is initialized (typically 1-2 tokens in block 0).
+    while cp < cp_end && repeat_v.is_none() {
+        decode_exact_step(
+            src,
+            dst,
+            tables,
+            &mut cp,
+            &mut op,
+            op_end,
+            &mut lp,
+            lp_end,
+            &mut out,
+            out_lim,
+            &mut repeat_v,
+        )?;
+    }
+
+    if let Some(v_init) = repeat_v {
+        let mut v = v_init as u32;
+        let cmd_slice = &src[..cp_end];
+        let dst_inner = &mut dst[..out_lim];
+
+        // Phase 1: 4-small-token single-budget loop with call-free inline big-token fast path.
+        if let (Some(cp_lim), Some(op_lim), Some(lp_lim), Some(out_lim_g)) = (
+            cmd_slice.len().checked_sub(GROUP_TOKS),
+            src.len().checked_sub(GROUP_OFF_WIN),
+            src.len().checked_sub(GROUP_LIT_WIN),
+            dst_inner.len().checked_sub(GROUP_OUT_SLACK),
+        ) {
+            while cp <= cp_lim && op <= op_lim && lp <= lp_lim && out <= out_lim_g {
+                let cmds: &[u8; GROUP_TOKS] = cmd_slice[cp..cp + GROUP_TOKS].try_into().unwrap();
+                let off_win: &[u8; GROUP_OFF_WIN] =
+                    src[op..op + GROUP_OFF_WIN].try_into().unwrap();
+                let lit_win: &[u8; GROUP_LIT_WIN] =
+                    src[lp..lp + GROUP_LIT_WIN].try_into().unwrap();
+
+                let mut op_rel = 0usize;
+                let mut lp_rel = 0usize;
+                let mut o = out;
+                let mut hit_big = usize::MAX;
+
+                macro_rules! small_tok {
+                    ($lbl:lifetime, $j:expr) => {{
+                        let c = cmds[$j] as usize;
+                        let p = pack.pack[c];
+                        if (p as i32) < 0 {
+                            hit_big = c;
+                            cp += $j + 1;
+                            op += op_rel;
+                            lp += lp_rel;
+                            out = o;
+                            break $lbl;
+                        }
+                        let mask = p as u32;
+                        let ob = ((p >> 32) & 0x3) as usize;
+                        let lit = ((p >> 40) & 0x1F) as usize;
+                        let len = ((p >> 48) & 0x3F) as usize;
+
+                        let loaded =
+                            u32::from_le_bytes(off_win[op_rel..op_rel + 4].try_into().unwrap());
+                        let masked = loaded & mask;
+                        v = if mask != 0 { masked } else { v };
+                        op_rel += ob;
+
+                        kernel.copy16(
+                            lit_win[lp_rel..lp_rel + DEC_LITERAL_COPY]
+                                .try_into()
+                                .unwrap(),
+                            (&mut dst_inner[o..o + DEC_LITERAL_COPY])
+                                .try_into()
+                                .unwrap(),
+                        );
+                        lp_rel += lit;
+                        o += lit;
+
+                        let dis = (v as usize) + MIN_DIS;
+                        let Some(src_pos) = o.checked_sub(dis) else {
+                            return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                        };
+                        kernel.copy32_within(dst_inner, src_pos, o);
+                        o += len;
+                    }};
+                }
+
+                'toks: {
+                    small_tok!('toks, 0);
+                    small_tok!('toks, 1);
+                    small_tok!('toks, 2);
+                    small_tok!('toks, 3);
+                    cp += GROUP_TOKS;
+                    op += op_rel;
+                    lp += lp_rel;
+                    out = o;
+                }
+
+                if hit_big != usize::MAX {
+                    let blen = pack.full_len[hit_big] as usize;
+                    if blen > 0 {
+                        if blen > dst_inner.len() - out {
+                            return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                        }
+                        let dis = (v as usize) + MIN_DIS;
+                        if dis > out {
+                            return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                        }
+                        copy_big_match_fast(dst_inner, out, dis, blen, kernel);
+                        out += blen;
+                    } else {
+                        let blit = pack.full_lit[hit_big] as usize;
+                        if lp > lp_end || blit > lp_end - lp {
+                            return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+                        }
+                        if blit > dst_inner.len() - out {
+                            return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                        }
+                        copy_big_lit_fast(src, dst_inner, lp, out, blit, kernel);
+                        lp += blit;
+                        out += blit;
+                    }
+                }
+            }
         }
 
-        let batch = if repeat_v.is_some() {
-            (cp_end - cp)
-                .min((src_len - lp) / DEC_LITERAL_COPY)
-                .min((src_len - op) / OFFSET_LOAD)
-                .min(if out < out_lim {
-                    (out_lim - out) / MAX_SMALL_OUT
-                } else {
-                    0
-                })
-        } else {
-            0
-        };
-
-        if batch > 0 {
-            let mut v = repeat_v.unwrap();
-            let batch_end = cp + batch;
-            let mut hit_big: Option<usize> = None;
-
-            for &cmd in &src[cp..batch_end] {
-                let c = cmd as usize;
-                let nb = tables.nb[c];
-                if nb & HEAVY_BIG_FLAG != 0 {
-                    hit_big = Some(c);
-                    break;
-                }
+        // Phase 2: single-token fast loop for the remaining tail before `decode_exact_step`.
+        if let (Some(op_lim1), Some(lp_lim1), Some(out_lim1)) = (
+            src.len().checked_sub(4),
+            src.len().checked_sub(DEC_LITERAL_COPY),
+            dst_inner.len().checked_sub(DEC_LITERAL_COPY + VECTOR_WIDTH),
+        ) {
+            while cp < cp_end && op <= op_lim1 && lp <= lp_lim1 && out <= out_lim1 {
+                let c = cmd_slice[cp] as usize;
                 cp += 1;
-
-                let lit = tables.lit[c] as usize;
-                let len = tables.len[c] as usize;
-                let m = tables.mask[c];
-
-                copy16(src, lp, dst, out);
-                out += lit;
-                lp += lit;
-
-                // Branchless masked 4-byte offset load (avoids ~45% mispredict on R vs S/N/F).
-                let loaded = u32::from_le_bytes(src[op..op + 4].try_into().unwrap());
-                let keep = if m == 0 { !0usize } else { 0usize };
-                v = ((loaded & m) as usize) | (v & keep);
-                op += nb as usize;
-
-                let dis = v + MIN_DIS;
-                if dis > out {
-                    return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                let p = pack.pack[c];
+                if (p as i32) < 0 {
+                    let blen = pack.full_len[c] as usize;
+                    if blen > 0 {
+                        if blen > dst_inner.len() - out {
+                            return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                        }
+                        let dis = (v as usize) + MIN_DIS;
+                        if dis > out {
+                            return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                        }
+                        copy_big_match_fast(dst_inner, out, dis, blen, kernel);
+                        out += blen;
+                    } else {
+                        let blit = pack.full_lit[c] as usize;
+                        if lp > lp_end || blit > lp_end - lp {
+                            return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+                        }
+                        if blit > dst_inner.len() - out {
+                            return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                        }
+                        copy_big_lit_fast(src, dst_inner, lp, out, blit, kernel);
+                        lp += blit;
+                        out += blit;
+                    }
+                    continue;
                 }
 
-                copy_match32(dst, out, dis);
+                let mask = p as u32;
+                let ob = ((p >> 32) & 0x3) as usize;
+                let lit = ((p >> 40) & 0x1F) as usize;
+                let len = ((p >> 48) & 0x3F) as usize;
+
+                let loaded = u32::from_le_bytes(src[op..op + 4].try_into().unwrap());
+                let masked = loaded & mask;
+                v = if mask != 0 { masked } else { v };
+                op += ob;
+
+                kernel.copy16(
+                    src[lp..lp + DEC_LITERAL_COPY].try_into().unwrap(),
+                    (&mut dst_inner[out..out + DEC_LITERAL_COPY])
+                        .try_into()
+                        .unwrap(),
+                );
+                lp += lit;
+                out += lit;
+
+                let dis = (v as usize) + MIN_DIS;
+                let Some(src_pos) = out.checked_sub(dis) else {
+                    return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                };
+                kernel.copy32_within(dst_inner, src_pos, out);
                 out += len;
             }
-
-            if let Some(c) = hit_big {
-                cp += 1;
-                let lit = tables.full_lit[c] as usize;
-                let len = tables.full_len[c] as usize;
-                let ob = (tables.nb[c] & !HEAVY_BIG_FLAG) as usize;
-
-                if lp > lp_end || op > op_end || lit > lp_end - lp || ob > op_end - op {
-                    return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
-                }
-                if out > out_lim || lit + len > out_lim - out {
-                    return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
-                }
-
-                if lit > 0 {
-                    dst[out..out + lit].copy_from_slice(&src[lp..lp + lit]);
-                    lp += lit;
-                    out += lit;
-                }
-
-                if ob > 0 {
-                    let loaded = u32::from_le_bytes(src[op..op + 4].try_into().unwrap());
-                    v = (loaded & tables.mask[c]) as usize;
-                    op += ob;
-                }
-
-                if len > 0 {
-                    let dis = v + MIN_DIS;
-                    if dis > out {
-                        return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
-                    }
-                    copy_match_big(dst, out, dis, len);
-                    out += len;
-                }
-            }
-
-            repeat_v = Some(v);
-            continue;
         }
 
+        repeat_v = Some(v as usize);
+    }
+
+    if lp > lp_end || op > op_end {
+        return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+    }
+
+    while cp < cp_end {
         decode_exact_step(
             src,
             dst,
@@ -290,12 +606,67 @@ fn decode_fast_block(
     Ok((out, repeat_v))
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_fast_block<const IS_TABLE_S: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    cp: usize,
+    cp_end: usize,
+    op: usize,
+    op_end: usize,
+    lp: usize,
+    lp_end: usize,
+    out: usize,
+    out_lim: usize,
+    repeat_v: Option<usize>,
+) -> Result<(usize, Option<usize>), Error> {
+    #[cfg(feature = "simd")]
+    {
+        let level = fearless_simd::Level::new();
+        fearless_simd::dispatch!(level, simd => {
+            decode_fast_block_with::<IS_TABLE_S, _>(
+                src,
+                dst,
+                cp,
+                cp_end,
+                op,
+                op_end,
+                lp,
+                lp_end,
+                out,
+                out_lim,
+                repeat_v,
+                SimdCopy(simd),
+            )
+        })
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        decode_fast_block_with::<IS_TABLE_S, _>(
+            src,
+            dst,
+            cp,
+            cp_end,
+            op,
+            op_end,
+            lp,
+            lp_end,
+            out,
+            out_lim,
+            repeat_v,
+            ScalarCopy,
+        )
+    }
+}
+
 /// Safe batched fixed-width fast decoder for Heavy streams (`#![forbid(unsafe_code)]`).
 ///
-/// Uses compile-time predecoded [`DecodeTables`] (`nb`, `lit`, `len`, `mask`) with
-/// 16-byte literal copies, 4-byte masked offset loads, and 32-byte match copies on
-/// small tokens, fast 32-byte chunked match expansion on big tokens, and an exact
-/// checked fallback before the first distance or at block/stream tails.
+/// Uses compile-time packed 64-bit lookup tables (`PACK_A` / `PACK_S`), a
+/// single-dispatch runtime SIMD kernel (`fearless_simd::dispatch!` when
+/// `feature = "simd"` is enabled), a 4-small-token single-budget hot loop with
+/// call-free inline 2x32B/4x32B big-token copies, a 1-token fast tail, and an
+/// exact checked fallback before the first distance or at stream tails.
 pub fn decode_fast(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
     crate::zone!("heavy.decode");
     let hdr = Header::parse(src)?;
@@ -337,7 +708,6 @@ pub(crate) fn decode_fast_with_header(
         return Ok(n);
     }
 
-    let tables = tables_for(codebook);
     let dst = &mut dst[..n];
     let out_lim = n - LITERAL_SUFFIX_MIN;
 
@@ -372,9 +742,29 @@ pub(crate) fn decode_fast_with_header(
         let lp = op_end;
         let lp_end = lp + lit_cnt;
 
-        (out, repeat_v) = decode_fast_block(
-            src, dst, tables, cp, cp_end, op, op_end, lp, lp_end, out, out_lim, repeat_v,
-        )?;
+        if tok_cnt == 0 {
+            if off_cnt != 0 {
+                return Err(Error::Corrupt(CorruptKind::UnusedBlockBytes));
+            }
+            if lit_cnt > n - out {
+                return Err(Error::Corrupt(CorruptKind::OutputSizeMismatch));
+            }
+            if lit_cnt > 0 {
+                dst[out..out + lit_cnt].copy_from_slice(&src[lp..lp_end]);
+                out += lit_cnt;
+            }
+            pos = lp_end;
+            continue;
+        }
+
+        (out, repeat_v) = match codebook {
+            HeavyCodebook::A => decode_fast_block::<false>(
+                src, dst, cp, cp_end, op, op_end, lp, lp_end, out, out_lim, repeat_v,
+            )?,
+            HeavyCodebook::S => decode_fast_block::<true>(
+                src, dst, cp, cp_end, op, op_end, lp, lp_end, out, out_lim, repeat_v,
+            )?,
+        };
         pos = lp_end;
     }
 
@@ -1124,6 +1514,64 @@ mod tests {
                         m[pos] = (rnd() & 0xff) as u8;
                     }
                 }
+                assert_fast_matches_scalar(&m, n);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_batch_transitions_and_big_tokens_match_scalar() {
+        for codebook in [HeavyCodebook::A, HeavyCodebook::S] {
+            let mut b = HeavyBuilder::new(codebook);
+            // Seed history > 256 bytes and initialize repeat distance.
+            b.tok(HeavyKind::L, 256, 0, 0);
+            b.tok(HeavyKind::S, 0, 16, 64);
+
+            // Hit big tokens (R 64/128/256 and L 32/64/128/256) at every slot 0..4 of a batch,
+            // covering overlapping (dis < 64, dis < 128) and non-overlapping (dis >= 64, dis >= 128).
+            let big_cases: &[(HeavyKind, u32, u32, usize)] = &[
+                (HeavyKind::R, 0, 64, 33),
+                (HeavyKind::R, 0, 64, 63),
+                (HeavyKind::R, 0, 64, 64),
+                (HeavyKind::R, 0, 64, 128),
+                (HeavyKind::R, 0, 128, 33),
+                (HeavyKind::R, 0, 128, 127),
+                (HeavyKind::R, 0, 128, 128),
+                (HeavyKind::R, 0, 128, 256),
+                (HeavyKind::R, 0, 256, 33),
+                (HeavyKind::R, 0, 256, 256),
+                (HeavyKind::L, 32, 0, 0),
+                (HeavyKind::L, 64, 0, 0),
+                (HeavyKind::L, 128, 0, 0),
+                (HeavyKind::L, 256, 0, 0),
+            ];
+            for (idx, &(kind, lit, len, dis)) in big_cases.iter().enumerate() {
+                // Emit `idx % 4` small tokens before the big token so every batch slot 0..4 is hit.
+                if kind == HeavyKind::R {
+                    b.tok(HeavyKind::S, 0, 5, dis);
+                }
+                for _ in 0..(idx % 4) {
+                    b.tok(HeavyKind::R, 1, 5, 0);
+                }
+                b.tok(kind, lit, len, 0);
+            }
+            // Add enough small tokens to cross into both the 1-token fast tail and exact step tail.
+            for i in 0..20 {
+                b.tok(HeavyKind::S, 1, 6, MIN_DIS + (i % 16));
+            }
+            b.end_block(LITERAL_SUFFIX_MIN);
+
+            let s = b.stream();
+            let n = b.out.len();
+            assert_fast_matches_scalar(&s, n);
+
+            // Corrupt offsets across the entire offset stream (hitting DistanceOutOfBounds in batch slots).
+            let tok_cnt = read_u24_le(&s, HEADER_SIZE);
+            let off_cnt = read_u24_le(&s, HEADER_SIZE + 3);
+            let off_start = HEADER_SIZE + BLOCK_HEADER_SIZE + tok_cnt;
+            for i in (0..off_cnt).step_by(3) {
+                let mut m = s.clone();
+                m[off_start + i] = 0xFF;
                 assert_fast_matches_scalar(&m, n);
             }
         }
