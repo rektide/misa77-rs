@@ -4,11 +4,32 @@
 //! `fearless_simd::dispatch!`, never per row or per candidate.
 
 #[cfg(feature = "alloc")]
-use fearless_simd::{Level, dispatch, u8x16, u32x4};
-use fearless_simd::{prelude::*, u8x32, u32x8};
+use fearless_simd::{Level, dispatch, u32x4};
+use fearless_simd::{prelude::*, u8x16, u8x32, u32x8};
 
 #[cfg(feature = "alloc")]
 use crate::entropy::{CELL_SIZE, MIN_DIS, transform::delta_restore_cell_scalar};
+
+/// Copy 16 bytes using `u8x16` load/store in the active SIMD feature context.
+#[inline(always)]
+pub fn copy16<S: Simd>(simd: S, src: &[u8; 16], dst: &mut [u8; 16]) {
+    let v = u8x16::from_slice(simd, src);
+    v.store_slice(dst);
+}
+
+/// Copy 32 bytes using `u8x32` load/store in the active SIMD feature context.
+#[inline(always)]
+pub fn copy32<S: Simd>(simd: S, src: &[u8; 32], dst: &mut [u8; 32]) {
+    let v = u8x32::from_slice(simd, src);
+    v.store_slice(dst);
+}
+
+/// Copy 32 non-overlapping bytes within `buf` from `src_off` to `dst_off` using `u8x32`.
+#[inline(always)]
+pub fn copy32_within<S: Simd>(simd: S, buf: &mut [u8], src_off: usize, dst_off: usize) {
+    let v = u8x32::from_slice(simd, &buf[src_off..src_off + 32]);
+    v.store_slice(&mut buf[dst_off..dst_off + 32]);
+}
 
 /// Number of 32-bit slots in a Level-3 cache-line bucket row.
 pub const ROW_WID: usize = 16;
