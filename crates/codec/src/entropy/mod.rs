@@ -16,7 +16,7 @@ pub use decode::{
     EntropyBlockStats, EntropyScratch, EntropyStats, decode_into, decode_into_with_scratch,
     decode_scalar, decode_scalar_with_scratch, inspect_stream,
 };
-pub use encode::{EntropyEncodeScratch, encode_l11};
+pub use encode::{EntropyEncodeScratch, encode_l11, encode_l12, encode_l12_scalar};
 
 /// Raw prefix byte count stored at the end of every normal-mode Entropy stream.
 pub const PREFIX_SIZE: usize = 32;

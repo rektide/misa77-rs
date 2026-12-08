@@ -191,7 +191,14 @@ impl Encoder {
     const fn is_level_supported(level: Level) -> bool {
         matches!(
             level,
-            Level::L1 | Level::L2 | Level::L3 | Level::L4 | Level::L5 | Level::L6 | Level::L11
+            Level::L1
+                | Level::L2
+                | Level::L3
+                | Level::L4
+                | Level::L5
+                | Level::L6
+                | Level::L11
+                | Level::L12
         )
     }
 
@@ -206,6 +213,7 @@ impl Encoder {
             Level::L5 => light::encode_l5(src, dst, &mut self.light_scratch),
             Level::L6 => heavy::encode_l6(src, dst, &mut self.heavy_scratch),
             Level::L11 => entropy::encode_l11(src, dst, &mut self.entropy_scratch),
+            Level::L12 => entropy::encode_l12(src, dst, &mut self.entropy_scratch),
             other => Err(Error::UnsupportedLevel(other)),
         }
     }
@@ -310,26 +318,26 @@ mod tests {
             Level::L5,
             Level::L6,
             Level::L11,
+            Level::L12,
         ] {
             enc.set_level(implemented);
             let cont = encode_container_vec(&plain, EncodeConfig { level: implemented }).unwrap();
             let decoded = decode_container_vec(&cont, DecodeConfig::default()).unwrap();
             assert_eq!(decoded, plain);
         }
-        for unimpl in [Level::L12, Level::L13] {
-            enc.set_level(unimpl);
-            assert_eq!(
-                enc.encode_into(&plain, &mut [0u8; 512]),
-                Err(Error::UnsupportedLevel(unimpl))
-            );
-            assert_eq!(
-                encode_vec(&plain, EncodeConfig { level: unimpl }),
-                Err(Error::UnsupportedLevel(unimpl))
-            );
-            assert_eq!(
-                encode_container_vec(&plain, EncodeConfig { level: unimpl }),
-                Err(Error::UnsupportedLevel(unimpl))
-            );
-        }
+        let unimpl = Level::L13;
+        enc.set_level(unimpl);
+        assert_eq!(
+            enc.encode_into(&plain, &mut [0u8; 512]),
+            Err(Error::UnsupportedLevel(unimpl))
+        );
+        assert_eq!(
+            encode_vec(&plain, EncodeConfig { level: unimpl }),
+            Err(Error::UnsupportedLevel(unimpl))
+        );
+        assert_eq!(
+            encode_container_vec(&plain, EncodeConfig { level: unimpl }),
+            Err(Error::UnsupportedLevel(unimpl))
+        );
     }
 }

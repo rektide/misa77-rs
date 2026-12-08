@@ -7,18 +7,18 @@
 //! previous-block price table reuse, and the shared [`EntropyBlockCoder`] (plain,
 //! SUB, and stored modes; no DELTA).
 
-use alloc::vec::Vec;
-
 use crate::{
     entropy::{
         BLOCK_SIZE, MIN_DIS, MIN_NEW_TOK_MATCH_LEN, PREFIX_SIZE, SUFFIX_SIZE,
-        encode::hash_tables::{
-            PMASK, ROW8, Row8, eqmask8, hash3, hash4, hash8, load_u64_le, mlen, push_row8, slot,
-            table_bits,
+        encode::{
+            EntropyEncodeScratch,
+            hash_tables::{
+                PMASK, ROW8, eqmask8, hash3, hash4, hash8, load_u64_le, mlen, push_row8, slot,
+                table_bits,
+            },
         },
         writer::{
-            ENC_WINDOW, EntropyBlockCoder, PriceTable, TK_LIT, TK_REP, Token, frame_entropy_stream,
-            kind_of, min_len,
+            ENC_WINDOW, PriceTable, TK_LIT, TK_REP, Token, frame_entropy_stream, kind_of, min_len,
         },
     },
     error::Error,
@@ -31,66 +31,6 @@ const H8_MAX_BITS: u32 = 19;
 
 const LOOK_BIAS: i64 = 2 * (PriceTable::UNIT as i64);
 const NEAR_MAX: u32 = 1 << 8;
-
-/// Reusable scratch workspace for Entropy encoders (Level 11 and future levels).
-///
-/// Retains the [`EntropyBlockCoder`], hash tables, and literal prefix-sum buffers
-/// across [`crate::Encoder::encode_into`] calls to avoid steady-state reallocations.
-#[derive(Debug, Default)]
-pub struct EntropyEncodeScratch {
-    coder: EntropyBlockCoder,
-    h3_tab: Vec<u16>,
-    h4_tab: Vec<u32>,
-    h8_tab: Vec<Row8>,
-    lit_pre: Vec<u32>,
-    sub_lit_pre: Vec<u32>,
-}
-
-impl EntropyEncodeScratch {
-    /// Create an empty reusable Entropy encoder scratch without allocating.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            coder: EntropyBlockCoder::new(),
-            h3_tab: Vec::new(),
-            h4_tab: Vec::new(),
-            h8_tab: Vec::new(),
-            lit_pre: Vec::new(),
-            sub_lit_pre: Vec::new(),
-        }
-    }
-
-    fn prepare_fast(&mut self, max_block: usize, h3_bits: u32, h4_bits: u32, h8_bits: u32) {
-        self.coder.reset(max_block);
-
-        let h3_len = 1usize << h3_bits;
-        if self.h3_tab.len() < h3_len {
-            self.h3_tab.resize(h3_len, 0);
-        }
-        self.h3_tab[..h3_len].fill(0);
-
-        let h4_len = 1usize << h4_bits;
-        if self.h4_tab.len() < h4_len {
-            self.h4_tab.resize(h4_len, 0);
-        }
-        self.h4_tab[..h4_len].fill(0);
-
-        let h8_len = 1usize << h8_bits;
-        if self.h8_tab.len() < h8_len {
-            self.h8_tab.resize(h8_len, Row8::default());
-        }
-        self.h8_tab[..h8_len].fill(Row8::default());
-
-        let lit_len = max_block + 1;
-        if self.lit_pre.len() < lit_len {
-            self.lit_pre.resize(lit_len, 0);
-        }
-        let sub_len = max_block + 128;
-        if self.sub_lit_pre.len() < sub_len {
-            self.sub_lit_pre.resize(sub_len, 0);
-        }
-    }
-}
 
 #[derive(Copy, Clone, Debug)]
 struct Cand {

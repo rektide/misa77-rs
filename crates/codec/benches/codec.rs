@@ -293,6 +293,7 @@ fn bench_codec(c: &mut Criterion) {
         Level::L5,
         Level::L6,
         Level::L11,
+        Level::L12,
     ] {
         if levels_filter.contains(&level.as_u8()) {
             for spec in fixtures::STANDARD_FIXTURES {

@@ -108,6 +108,23 @@ const CMD_OF: CmdLookup = {
     CmdLookup { lit, mat, found }
 };
 
+/// Command byte for a literal-only command of `MAX_LIT` (`15`) literals.
+pub const MAX_LIT_CMD: u8 = CMD_OF.lit[MAX_LIT];
+
+/// Command byte for a literal-only command of `lit` (`1..=MAX_LIT`) literals.
+#[inline(always)]
+#[must_use]
+pub const fn lit_only_cmd(lit: usize) -> u8 {
+    CMD_OF.lit[lit]
+}
+
+/// Command byte for a match-only command of `len` (`1..=MAX_MATCH_LEN`) match bytes.
+#[inline(always)]
+#[must_use]
+pub const fn match_only_cmd(len: usize) -> u8 {
+    CMD_OF.mat[len]
+}
+
 const _: () = {
     assert!(CMD_OF.found == MAX_LIT + MAX_MATCH_LEN);
 };
@@ -684,6 +701,56 @@ fn flag_prices(c: &StreamCode, flag_cnt: usize, out: &mut [u32; 2]) {
     out[1] = p;
 }
 
+fn prices_from_streams(p: &Streams, prices: &mut PriceTable) {
+    let cc = &p.code[C_CMD];
+    let mut class_cnt = [0.0f64; 2];
+    let mut lit_cnt = [[0.0f64; MAX_LIT + 1]; 2];
+    let mut len_cnt = [[0.0f64; MAX_MATCH_LEN + 1]; 2];
+    let mut total = 0.0f64;
+
+    for (c, entry) in ENTROPY_CODEBOOK.iter().enumerate() {
+        let cls = entry.kind as usize;
+        let h = f64::from(cc.hist[c]);
+        class_cnt[cls] += h;
+        lit_cnt[cls][entry.lit as usize] += h;
+        len_cnt[cls][entry.len as usize] += h;
+        total += h;
+    }
+
+    let cmd_time = time_price(CYC_CMD + CYC_HUF);
+    for (c, entry) in ENTROPY_CODEBOOK.iter().enumerate() {
+        let bits = if cc.len[c] != 0 {
+            f64::from(cc.len[c])
+        } else {
+            let cls = entry.kind as usize;
+            (log2_f64((total + 1.0) / (class_cnt[cls] + 0.5))
+                + log2_f64((class_cnt[cls] + 1.0) / (lit_cnt[cls][entry.lit as usize] + 0.5))
+                + log2_f64((class_cnt[cls] + 1.0) / (len_cnt[cls][entry.len as usize] + 0.5))
+                + 1.0)
+                .clamp(2.0, UNSEEN_BITS)
+        };
+        prices.cmd[c] = (bits * f64::from(PriceTable::UNIT)) as u32 + cmd_time;
+    }
+
+    prices.sub = p.sub;
+    byte_prices(&p.code[if p.sub { C_LIT_SUB } else { C_LIT }], &mut prices.lit);
+    byte_prices(&p.code[C_O1], &mut prices.o1);
+    byte_prices(&p.code[C_O2L], &mut prices.o2[0]);
+    byte_prices(&p.code[C_O2H], &mut prices.o2[1]);
+    byte_prices(&p.code[C_O3L], &mut prices.o3[0]);
+    byte_prices(&p.code[C_O3M], &mut prices.o3[1]);
+    byte_prices(&p.code[C_O3H], &mut prices.o3[2]);
+
+    flag_prices(&p.code[C_F1], p.f1.len(), &mut prices.f1);
+    flag_prices(&p.code[C_F2], p.f2.len(), &mut prices.f2);
+
+    prices.merge = time_price(CYC_MERGE);
+    prices.far = time_price(CYC_FAR);
+    prices.token_cnt = p.token_cnt;
+    prices.build_splits();
+    prices.build_run_extra();
+}
+
 /// Reusable Entropy 10-stream block coder shared by Level 11 and Level 12 encoders.
 ///
 /// Retains all stream buffers, candidate output buffer, and price tables across
@@ -804,54 +871,27 @@ impl EntropyBlockCoder {
             .prices
             .as_deref_mut()
             .expect("EntropyBlockCoder::reset must be called first");
+        prices_from_streams(p, prices);
+    }
 
-        let cc = &p.code[C_CMD];
-        let mut class_cnt = [0.0f64; 2];
-        let mut lit_cnt = [[0.0f64; MAX_LIT + 1]; 2];
-        let mut len_cnt = [[0.0f64; MAX_MATCH_LEN + 1]; 2];
-        let mut total = 0.0f64;
-
-        for (c, entry) in ENTROPY_CODEBOOK.iter().enumerate() {
-            let cls = entry.kind as usize;
-            let h = f64::from(cc.hist[c]);
-            class_cnt[cls] += h;
-            lit_cnt[cls][entry.lit as usize] += h;
-            len_cnt[cls][entry.len as usize] += h;
-            total += h;
-        }
-
-        let cmd_time = time_price(CYC_CMD + CYC_HUF);
-        for (c, entry) in ENTROPY_CODEBOOK.iter().enumerate() {
-            let bits = if cc.len[c] != 0 {
-                f64::from(cc.len[c])
-            } else {
-                let cls = entry.kind as usize;
-                (log2_f64((total + 1.0) / (class_cnt[cls] + 0.5))
-                    + log2_f64((class_cnt[cls] + 1.0) / (lit_cnt[cls][entry.lit as usize] + 0.5))
-                    + log2_f64((class_cnt[cls] + 1.0) / (len_cnt[cls][entry.len as usize] + 0.5))
-                    + 1.0)
-                    .clamp(2.0, UNSEEN_BITS)
-            };
-            prices.cmd[c] = (bits * f64::from(PriceTable::UNIT)) as u32 + cmd_time;
-        }
-
-        prices.sub = p.sub;
-        byte_prices(&p.code[if p.sub { C_LIT_SUB } else { C_LIT }], &mut prices.lit);
-        byte_prices(&p.code[C_O1], &mut prices.o1);
-        byte_prices(&p.code[C_O2L], &mut prices.o2[0]);
-        byte_prices(&p.code[C_O2H], &mut prices.o2[1]);
-        byte_prices(&p.code[C_O3L], &mut prices.o3[0]);
-        byte_prices(&p.code[C_O3M], &mut prices.o3[1]);
-        byte_prices(&p.code[C_O3H], &mut prices.o3[2]);
-
-        flag_prices(&p.code[C_F1], p.f1.len(), &mut prices.f1);
-        flag_prices(&p.code[C_F2], p.f2.len(), &mut prices.f2);
-
-        prices.merge = time_price(CYC_MERGE);
-        prices.far = time_price(CYC_FAR);
-        prices.token_cnt = p.token_cnt;
-        prices.build_splits();
-        prices.build_run_extra();
+    /// Emit and analyse `self.tokens` for the block at `block_start` (without advancing
+    /// `self.rep_dis`), then rebuild `self.prices` from the resulting streams.
+    ///
+    /// Used by Level 12 (`entropy_mid`) on the first block to refine prior prices via a
+    /// two-pass parse before final emission.
+    pub fn reprice_from_current_tokens(&mut self, src: &[u8], block_start: usize) {
+        let mut end_rep_dis = self.rep_dis;
+        self.emit(src, block_start, &mut end_rep_dis);
+        self.analyse();
+        let cur = self
+            .cur
+            .as_deref()
+            .expect("EntropyBlockCoder::reset must be called first");
+        let prices = self
+            .prices
+            .as_deref_mut()
+            .expect("EntropyBlockCoder::reset must be called first");
+        prices_from_streams(cur, prices);
     }
 
     /// Update `self.prices` for the next block (prior for first block, previous block thereafter).
@@ -1116,6 +1156,7 @@ impl EntropyBlockCoder {
 /// - otherwise iterates 256 KiB absolute block cuts across `[PREFIX_SIZE, src.len() - SUFFIX_SIZE)`,
 ///   calling `encode_block(bs, be, &mut dst[out..])` per block,
 /// - appends the 80-byte `[32B raw prefix][48B raw suffix]` trailer.
+#[inline(always)]
 pub fn frame_entropy_stream<F>(
     src: &[u8],
     dst: &mut [u8],

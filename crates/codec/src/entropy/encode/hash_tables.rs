@@ -87,11 +87,17 @@ pub const fn table_bits(max_bits: u32, n: usize) -> u32 {
     }
 }
 
+/// Insert `v` at index 0 of a `W`-slot row, shifting older entries up by one.
+#[inline(always)]
+pub fn push_row<const W: usize>(row: &mut [u32; W], v: u32) {
+    row.copy_within(0..W - 1, 1);
+    row[0] = v;
+}
+
 /// Insert `v` at index 0 of an 8-slot row, shifting older entries up by one.
 #[inline(always)]
 pub fn push_row8(row: &mut [u32; ROW8], v: u32) {
-    row.copy_within(0..7, 1);
-    row[0] = v;
+    push_row(row, v);
 }
 
 /// Return an 8-bit mask whose bit `i` is set iff `(row[i] >> 24) == tag`.
@@ -134,6 +140,27 @@ pub(crate) fn lcp_bounded<K: LcpKernel>(kernel: &K, a: &[u8], b: &[u8], max_len:
         i += 1;
     }
     i
+}
+
+/// Match length between `src[at..]` and `src[cand..]`, capped at `max_len`, using a
+/// preloaded 32-byte query at `at`.
+///
+/// Precondition: `at + 32 <= src.len()` and `cand + 32 <= src.len()`.
+#[inline(always)]
+pub(crate) fn mlen_loaded<K: LcpKernel>(
+    kernel: &K,
+    src: &[u8],
+    at: usize,
+    cand: usize,
+    head: K::Query,
+    max_len: usize,
+) -> usize {
+    let cand_head: &[u8; 32] = src[cand..cand + 32].try_into().unwrap();
+    let mut len = kernel.lcp32_loaded(head, cand_head);
+    if len == 32 && max_len > 32 {
+        len += lcp_bounded(kernel, &src[at + 32..], &src[cand + 32..], max_len - 32);
+    }
+    len.min(max_len)
 }
 
 /// Match length between `src[at..]` and `src[cand..]`, capped at `max_len`.
