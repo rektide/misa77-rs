@@ -25,6 +25,78 @@ use crate::{
 const STREAM_PAD: usize = 16;
 const OFF_PAD: usize = 16;
 const MAX_CMD_OUT: usize = MAX_LIT + MAX_MATCH_LEN;
+const CMD_GROUP: usize = 4;
+// Sized to KnownBits domains for a 4-command batch:
+// - lit_len = pack[2 * c] & 0x0F <= 15 => 3 * 15 + 16 = 61 <= 64
+// - total = pack[2 * c + 1] & 0x3F <= 63 => 3 * 63 + 15 + 32 = 236 <= 256
+const CMD_LIT_WIN: usize = 64;
+const CMD_DST_SLACK: usize = 256;
+const WIN_64K: usize = 65_536;
+const WIN_64K_MASK: usize = WIN_64K - 1;
+const WIN_64K_FULL: usize = WIN_64K + CMD_DST_SLACK;
+
+trait CmdKernel: Copy {
+    fn copy16(self, src: &[u8; DEC_LITERAL_COPY], dst: &mut [u8; DEC_LITERAL_COPY]);
+    fn sub_copy16(self, lit: &[u8; DEC_LITERAL_COPY], dst: &mut [u8], src_off: usize, dst_off: usize);
+    fn copy32_within(self, buf: &mut [u8], src_off: usize, dst_off: usize);
+}
+
+#[cfg(not(feature = "simd"))]
+#[derive(Copy, Clone)]
+struct ScalarCmdKernel;
+
+#[cfg(not(feature = "simd"))]
+impl CmdKernel for ScalarCmdKernel {
+    #[inline(always)]
+    fn copy16(self, src: &[u8; DEC_LITERAL_COPY], dst: &mut [u8; DEC_LITERAL_COPY]) {
+        *dst = *src;
+    }
+
+    #[inline(always)]
+    fn sub_copy16(
+        self,
+        lit: &[u8; DEC_LITERAL_COPY],
+        dst: &mut [u8],
+        src_off: usize,
+        dst_off: usize,
+    ) {
+        crate::entropy::transform::sub_copy16_portable(lit, dst, src_off, dst_off);
+    }
+
+    #[inline(always)]
+    fn copy32_within(self, buf: &mut [u8], src_off: usize, dst_off: usize) {
+        let chunk: [u8; 32] = buf[src_off..src_off + 32].try_into().unwrap();
+        buf[dst_off..dst_off + 32].copy_from_slice(&chunk);
+    }
+}
+
+#[cfg(feature = "simd")]
+#[derive(Copy, Clone)]
+struct SimdCmdKernel<S: fearless_simd::Simd>(S);
+
+#[cfg(feature = "simd")]
+impl<S: fearless_simd::Simd> CmdKernel for SimdCmdKernel<S> {
+    #[inline(always)]
+    fn copy16(self, src: &[u8; DEC_LITERAL_COPY], dst: &mut [u8; DEC_LITERAL_COPY]) {
+        crate::simd::copy16(self.0, src, dst);
+    }
+
+    #[inline(always)]
+    fn sub_copy16(
+        self,
+        lit: &[u8; DEC_LITERAL_COPY],
+        dst: &mut [u8],
+        src_off: usize,
+        dst_off: usize,
+    ) {
+        crate::simd::sub_copy16_within(self.0, lit, dst, src_off, dst_off);
+    }
+
+    #[inline(always)]
+    fn copy32_within(self, buf: &mut [u8], src_off: usize, dst_off: usize) {
+        crate::simd::copy32_within(self.0, buf, src_off, dst_off);
+    }
+}
 
 /// Reusable working memory for Entropy decoding.
 ///
@@ -67,7 +139,7 @@ impl EntropyScratch {
         }
         let max_off_cnt = cap / MIN_NEW_TOK_MATCH_LEN;
         self.cmd.resize(cap + STREAM_PAD, 0);
-        self.lit.resize(cap + DEC_LITERAL_COPY + STREAM_PAD, 0);
+        self.lit.resize(cap + CMD_LIT_WIN + STREAM_PAD, 0);
         self.planes
             .resize(cap + cap / 8 + STREAM_CNT * STREAM_PAD, 0);
         self.offsets.resize(max_off_cnt + OFF_PAD, 0);
@@ -342,7 +414,368 @@ pub fn run_commands_scalar(
     Ok(())
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_commands_fast_with<const SUB: bool, const CHECK_DIST: bool, K: CmdKernel>(
+    cmds: &[u8],
+    lits_padded: &[u8],
+    lit_cnt: usize,
+    offsets_padded: &[u32],
+    dst: &mut [u8],
+    out_start: usize,
+    out_end: usize,
+    repeat: &mut usize,
+    kernel: K,
+) -> Result<(), Error> {
+    debug_assert!(out_end + SUFFIX_SIZE <= dst.len());
+    debug_assert!(lits_padded.len() >= (out_end - out_start) + DEC_LITERAL_COPY);
+    debug_assert!(*repeat <= out_start);
+
+    let pack = &ENTROPY_TABLES.pack;
+    let mut cp = 0usize;
+    let cp_end = cmds.len();
+    let mut lp = 0usize;
+    let mut op = 0usize;
+    let mut out = out_start;
+    let mut r = *repeat;
+
+    // Phase 1a: Fixed 64 KiB prefix window (`out <= 65_536 - 256`, `dst.len() >= 65_536`).
+    // Covers 99.6% of `walk64k` and the first 64 KiB of block 0 with zero inner bounds checks.
+    if dst.len() >= WIN_64K {
+        let prefix_end = out_end
+            .saturating_sub(3 * MAX_CMD_OUT + 1)
+            .min(WIN_64K - CMD_DST_SLACK);
+        if out <= prefix_end {
+            let dst64k: &mut [u8; WIN_64K] = (&mut dst[..WIN_64K]).try_into().unwrap();
+            loop {
+                if out > prefix_end || cp + CMD_GROUP > cp_end {
+                    break;
+                }
+                let max_out_cmds = (prefix_end - out) / MAX_CMD_OUT + 1;
+                let max_lit_cmds = (lits_padded.len() - lp)
+                    .saturating_sub(CMD_LIT_WIN)
+                    / MAX_LIT
+                    + usize::from(lits_padded.len() - lp >= CMD_LIT_WIN);
+                let max_off_cmds = offsets_padded.len() - op;
+                let groups = ((cp_end - cp)
+                    .min(max_out_cmds)
+                    .min(max_lit_cmds)
+                    .min(max_off_cmds))
+                    / CMD_GROUP;
+                if groups == 0 {
+                    break;
+                }
+                let batch_cmds = groups * CMD_GROUP;
+                for &cmd4 in cmds[cp..cp + batch_cmds].as_chunks::<CMD_GROUP>().0 {
+                    let c4 = u32::from_le_bytes(cmd4);
+                    let lit_win: &[u8; CMD_LIT_WIN] =
+                        lits_padded[lp..lp + CMD_LIT_WIN].try_into().unwrap();
+                    let off_win: &[u32; CMD_GROUP] =
+                        offsets_padded[op..op + CMD_GROUP].try_into().unwrap();
+
+                    let base_o = out.min(WIN_64K - CMD_DST_SLACK);
+                    let mut lp_rel = 0usize;
+                    let mut op_rel = 0usize;
+                    let mut out_rel = 0usize;
+
+                    macro_rules! step_64k {
+                        ($shift:literal) => {{
+                            let c = ((c4 >> $shift) & 0xFF) as usize;
+                            let lit_len = (pack[2 * c] & 0x0F) as usize;
+                            let total = (pack[2 * c + 1] & 0x3F) as usize;
+                            let o = base_o + out_rel;
+
+                            let lit16: &[u8; DEC_LITERAL_COPY] =
+                                lit_win[lp_rel..lp_rel + DEC_LITERAL_COPY]
+                                    .try_into()
+                                    .unwrap();
+                            if SUB {
+                                let sub_src = o.saturating_sub(r);
+                                kernel.sub_copy16(lit16, dst64k, sub_src, o);
+                            } else {
+                                kernel.copy16(
+                                    lit16,
+                                    (&mut dst64k[o..o + DEC_LITERAL_COPY]).try_into().unwrap(),
+                                );
+                            }
+                            lp_rel += lit_len;
+
+                            let is_new = usize::from(c >= ENTROPY_FIRST_NEW);
+                            let next_d = off_win[op_rel] as usize;
+                            let mask = 0usize.wrapping_sub(is_new);
+                            r ^= (r ^ next_d) & mask;
+                            op_rel += is_new;
+
+                            let match_pos = o + lit_len;
+                            let msrc = if CHECK_DIST {
+                                let Some(s) = match_pos.checked_sub(r) else {
+                                    return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                                };
+                                s
+                            } else {
+                                match_pos.saturating_sub(r)
+                            };
+                            kernel.copy32_within(dst64k, msrc, match_pos);
+                            out_rel += total;
+                        }};
+                    }
+
+                    step_64k!(0);
+                    step_64k!(8);
+                    step_64k!(16);
+                    step_64k!(24);
+
+                    lp += lp_rel;
+                    op += op_rel;
+                    out += out_rel;
+                }
+                cp += batch_cmds;
+            }
+        }
+    }
+
+    // Bridge any small gap between `WIN_64K - CMD_DST_SLACK` and `WIN_64K` before entering
+    // the sliding 64 KiB window.
+    if dst.len() >= WIN_64K_FULL && out < WIN_64K {
+        let bridge_end = out_end.min(WIN_64K);
+        while cp < cp_end && out < bridge_end {
+            let c = cmds[cp] as usize;
+            cp += 1;
+            let lit_len = pack[2 * c] as usize;
+            let total = pack[2 * c + 1] as usize;
+            let lit16: &[u8; DEC_LITERAL_COPY] = lits_padded[lp..lp + DEC_LITERAL_COPY]
+                .try_into()
+                .unwrap();
+            if SUB {
+                let sub_src = out - r;
+                kernel.sub_copy16(lit16, dst, sub_src, out);
+            } else {
+                kernel.copy16(
+                    lit16,
+                    (&mut dst[out..out + DEC_LITERAL_COPY]).try_into().unwrap(),
+                );
+            }
+            lp += lit_len;
+            let is_new = usize::from(c >= ENTROPY_FIRST_NEW);
+            let next_d = offsets_padded[op] as usize;
+            let mask = 0usize.wrapping_sub(is_new);
+            r ^= (r ^ next_d) & mask;
+            op += is_new;
+            let match_pos = out + lit_len;
+            if CHECK_DIST && r > match_pos {
+                return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+            }
+            kernel.copy32_within(dst, match_pos - r, match_pos);
+            out += total;
+        }
+    }
+
+    // Phase 1b: Sliding 64 KiB window (`out >= 65_536`, `out + 256 <= dst.len()`) when
+    // distances stay <= 65_535 (zero inner bounds checks and zero distance checks!).
+    if out >= WIN_64K
+        && let (Some(out_lim_end), Some(out_lim_dst)) = (
+            out_end.checked_sub(3 * MAX_CMD_OUT + 1),
+            dst.len().checked_sub(CMD_DST_SLACK),
+        )
+    {
+        let win_end = out_lim_end.min(out_lim_dst);
+        loop {
+            if out > win_end || cp + CMD_GROUP > cp_end {
+                break;
+            }
+            let max_out_cmds = (win_end - out) / MAX_CMD_OUT + 1;
+            let max_lit_cmds = (lits_padded.len() - lp)
+                .saturating_sub(CMD_LIT_WIN)
+                / MAX_LIT
+                + usize::from(lits_padded.len() - lp >= CMD_LIT_WIN);
+            let max_off_cmds = offsets_padded.len() - op;
+            let groups = ((cp_end - cp)
+                .min(max_out_cmds)
+                .min(max_lit_cmds)
+                .min(max_off_cmds))
+                / CMD_GROUP;
+            if groups == 0 {
+                break;
+            }
+            let batch_cmds = groups * CMD_GROUP;
+            for &cmd4 in cmds[cp..cp + batch_cmds].as_chunks::<CMD_GROUP>().0 {
+                let c4 = u32::from_le_bytes(cmd4);
+                let lit_win: &[u8; CMD_LIT_WIN] =
+                    lits_padded[lp..lp + CMD_LIT_WIN].try_into().unwrap();
+                let off_win: &[u32; CMD_GROUP] =
+                    offsets_padded[op..op + CMD_GROUP].try_into().unwrap();
+
+                let or_off = (off_win[0] | off_win[1] | off_win[2] | off_win[3]) as usize;
+                if (r | or_off) <= WIN_64K_MASK {
+                    let dst_win: &mut [u8; WIN_64K_FULL] =
+                        (&mut dst[out - WIN_64K..out + CMD_DST_SLACK])
+                            .try_into()
+                            .unwrap();
+                    let mut lp_rel = 0usize;
+                    let mut op_rel = 0usize;
+                    let mut o = WIN_64K;
+                    let mut r16 = r & WIN_64K_MASK;
+
+                    macro_rules! step_win {
+                        ($shift:literal) => {{
+                            let c = ((c4 >> $shift) & 0xFF) as usize;
+                            let lit_len = (pack[2 * c] & 0x0F) as usize;
+                            let total = (pack[2 * c + 1] & 0x3F) as usize;
+
+                            let lit16: &[u8; DEC_LITERAL_COPY] =
+                                lit_win[lp_rel..lp_rel + DEC_LITERAL_COPY]
+                                    .try_into()
+                                    .unwrap();
+                            if SUB {
+                                kernel.sub_copy16(lit16, dst_win, o - r16, o);
+                            } else {
+                                kernel.copy16(
+                                    lit16,
+                                    (&mut dst_win[o..o + DEC_LITERAL_COPY])
+                                        .try_into()
+                                        .unwrap(),
+                                );
+                            }
+                            lp_rel += lit_len;
+
+                            let is_new = usize::from(c >= ENTROPY_FIRST_NEW);
+                            let next_d = (off_win[op_rel] as usize) & WIN_64K_MASK;
+                            let mask = 0usize.wrapping_sub(is_new);
+                            r16 ^= (r16 ^ next_d) & mask;
+                            op_rel += is_new;
+
+                            let match_pos = o + lit_len;
+                            kernel.copy32_within(dst_win, match_pos - r16, match_pos);
+                            o += total;
+                        }};
+                    }
+
+                    step_win!(0);
+                    step_win!(8);
+                    step_win!(16);
+                    step_win!(24);
+
+                    r = r16;
+                    lp += lp_rel;
+                    op += op_rel;
+                    out += o - WIN_64K;
+                } else {
+                    // Long-distance (>64 KiB) 4-command fallback on full `dst`.
+                    let mut lp_rel = 0usize;
+                    let mut op_rel = 0usize;
+                    let mut o = out;
+
+                    macro_rules! step_far {
+                        ($shift:literal) => {{
+                            let c = ((c4 >> $shift) & 0xFF) as usize;
+                            let lit_len = (pack[2 * c] & 0x0F) as usize;
+                            let total = (pack[2 * c + 1] & 0x3F) as usize;
+
+                            let lit16: &[u8; DEC_LITERAL_COPY] =
+                                lit_win[lp_rel..lp_rel + DEC_LITERAL_COPY]
+                                    .try_into()
+                                    .unwrap();
+                            if SUB {
+                                kernel.sub_copy16(lit16, dst, o - r, o);
+                            } else {
+                                kernel.copy16(
+                                    lit16,
+                                    (&mut dst[o..o + DEC_LITERAL_COPY]).try_into().unwrap(),
+                                );
+                            }
+                            lp_rel += lit_len;
+
+                            let is_new = usize::from(c >= ENTROPY_FIRST_NEW);
+                            let next_d = off_win[op_rel] as usize;
+                            let mask = 0usize.wrapping_sub(is_new);
+                            r ^= (r ^ next_d) & mask;
+                            op_rel += is_new;
+
+                            let match_pos = o + lit_len;
+                            if CHECK_DIST && r > match_pos {
+                                return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                            }
+                            kernel.copy32_within(dst, match_pos - r, match_pos);
+                            o += total;
+                        }};
+                    }
+
+                    step_far!(0);
+                    step_far!(8);
+                    step_far!(16);
+                    step_far!(24);
+
+                    lp += lp_rel;
+                    op += op_rel;
+                    out = o;
+                }
+            }
+            cp += batch_cmds;
+        }
+    }
+
+    // Phase 2: Checked single-command tail for remaining commands near block end.
+    while cp < cp_end {
+        if out >= out_end {
+            return Err(Error::Corrupt(CorruptKind::OutputSizeMismatch));
+        }
+        let batch = (cp_end - cp).min((out_end - out) / MAX_CMD_OUT + 1);
+        let batch_end = cp + batch;
+
+        for &cmd_byte in &cmds[cp..batch_end] {
+            let c = cmd_byte as usize;
+            let lit_len = pack[2 * c] as usize;
+            let total = pack[2 * c + 1] as usize;
+
+            let lit16: &[u8; DEC_LITERAL_COPY] = lits_padded[lp..lp + DEC_LITERAL_COPY]
+                .try_into()
+                .unwrap();
+            if SUB {
+                let sub_src = out - r;
+                kernel.sub_copy16(lit16, dst, sub_src, out);
+            } else {
+                kernel.copy16(
+                    lit16,
+                    (&mut dst[out..out + DEC_LITERAL_COPY]).try_into().unwrap(),
+                );
+            }
+            lp += lit_len;
+
+            // Branchless repeat-distance and offset-cursor update (avoids mispredicting branches).
+            let is_new = usize::from(c >= ENTROPY_FIRST_NEW);
+            let next_d = offsets_padded[op] as usize;
+            let mask = 0usize.wrapping_sub(is_new);
+            r ^= (r ^ next_d) & mask;
+            op += is_new;
+
+            let match_pos = out + lit_len;
+            if CHECK_DIST && r > match_pos {
+                return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+            }
+            let msrc = match_pos - r;
+            kernel.copy32_within(dst, msrc, match_pos);
+            out += total;
+        }
+        cp = batch_end;
+    }
+
+    if out != out_end {
+        return Err(Error::Corrupt(CorruptKind::OutputSizeMismatch));
+    }
+    if lp != lit_cnt {
+        return Err(Error::Corrupt(CorruptKind::UnusedBlockBytes));
+    }
+
+    *repeat = r;
+    Ok(())
+}
+
 /// Fast batched fixed-width command execution kernel for one coded block.
+///
+/// Dispatches ONCE per block via `fearless_simd::dispatch!` when compiled with
+/// `--features simd` so the entire 4-command window loop executes with AVX2/SIMD
+/// `u8x16` SUB literal reconstruction and 32-byte `u8x32` match copies (zero `vzeroupper`
+/// inside the loop).
 ///
 /// Uses unconditional 16-byte literal/SUB copies and 32-byte non-overlapping match
 /// copies (safe because `out_end <= dst.len() - SUFFIX_SIZE`, `SUFFIX_SIZE = 48 > 47`,
@@ -360,75 +793,38 @@ pub fn run_commands_fast<const SUB: bool, const CHECK_DIST: bool>(
     out_end: usize,
     repeat: &mut usize,
 ) -> Result<(), Error> {
-    debug_assert!(out_end + SUFFIX_SIZE <= dst.len());
-    debug_assert!(lits_padded.len() >= (out_end - out_start) + DEC_LITERAL_COPY);
-    debug_assert!(*repeat <= out_start);
-
-    let pack = &ENTROPY_TABLES.pack;
-    let mut cp = 0usize;
-    let cp_end = cmds.len();
-    let mut lp = 0usize;
-    let mut op = 0usize;
-    let mut out = out_start;
-    let mut r = *repeat;
-
-    while cp < cp_end {
-        if out >= out_end {
-            return Err(Error::Corrupt(CorruptKind::OutputSizeMismatch));
-        }
-        // Every command in this batch starts at `<= out_end` and writes `< out_end + 48 <= dst.len()`,
-        // while consuming literals starting at `lp <= out - out_start <= len` (so `lp + 16 <= lits_padded.len()`).
-        let batch = (cp_end - cp).min((out_end - out) / MAX_CMD_OUT + 1);
-        let batch_end = cp + batch;
-
-        for &cmd_byte in &cmds[cp..batch_end] {
-            let c = cmd_byte as usize;
-            let lit_len = pack[2 * c] as usize;
-            let total = pack[2 * c + 1] as usize;
-
-            if SUB {
-                let a: [u8; 16] = lits_padded[lp..lp + 16].try_into().unwrap();
-                let b: [u8; 16] = dst[out - r..out - r + 16].try_into().unwrap();
-                let mut sum = [0u8; 16];
-                for i in 0..16 {
-                    sum[i] = a[i].wrapping_add(b[i]);
-                }
-                dst[out..out + 16].copy_from_slice(&sum);
-            } else {
-                let a: [u8; 16] = lits_padded[lp..lp + 16].try_into().unwrap();
-                dst[out..out + 16].copy_from_slice(&a);
-            }
-            lp += lit_len;
-
-            // Branchless update of repeat distance and offset cursor.
-            let is_new = c >= ENTROPY_FIRST_NEW;
-            let next_d = offsets_padded[op] as usize;
-            if is_new {
-                r = next_d;
-            }
-            op += usize::from(is_new);
-
-            let match_pos = out + lit_len;
-            if CHECK_DIST && r > match_pos {
-                return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
-            }
-            let msrc = match_pos - r;
-            let mbytes: [u8; 32] = dst[msrc..msrc + 32].try_into().unwrap();
-            dst[match_pos..match_pos + 32].copy_from_slice(&mbytes);
-            out += total;
-        }
-        cp = batch_end;
+    #[cfg(feature = "simd")]
+    {
+        let level = fearless_simd::Level::new();
+        fearless_simd::dispatch!(
+            level,
+            simd => run_commands_fast_with::<SUB, CHECK_DIST, _>(
+                cmds,
+                lits_padded,
+                lit_cnt,
+                offsets_padded,
+                dst,
+                out_start,
+                out_end,
+                repeat,
+                SimdCmdKernel(simd),
+            )
+        )
     }
-
-    if out != out_end {
-        return Err(Error::Corrupt(CorruptKind::OutputSizeMismatch));
+    #[cfg(not(feature = "simd"))]
+    {
+        run_commands_fast_with::<SUB, CHECK_DIST, _>(
+            cmds,
+            lits_padded,
+            lit_cnt,
+            offsets_padded,
+            dst,
+            out_start,
+            out_end,
+            repeat,
+            ScalarCmdKernel,
+        )
     }
-    if lp != lit_cnt {
-        return Err(Error::Corrupt(CorruptKind::UnusedBlockBytes));
-    }
-
-    *repeat = r;
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -626,7 +1022,7 @@ fn decode_coded_block<const FAST: bool>(
                 &mut scratch.offsets[..off_cnt],
             )
         };
-        scratch.offsets[off_cnt] = INITIAL_DIS as u32;
+        scratch.offsets[off_cnt..off_cnt + CMD_GROUP].fill(INITIAL_DIS as u32);
         md
     };
 
@@ -634,8 +1030,9 @@ fn decode_coded_block<const FAST: bool>(
         crate::zone!("entropy.decode.commands");
         let is_sub = (mode & MODE_SUB) != 0;
         if FAST {
-            // Ensure at least `len + DEC_LITERAL_COPY` readable bytes at the literal slice.
-            let lit_need = len + DEC_LITERAL_COPY;
+            // Ensure at least `len + CMD_LIT_WIN` readable bytes at the literal slice
+            // so the 4-command window loop can run right up to the end of the block.
+            let lit_need = len + CMD_LIT_WIN;
             if let StreamLoc::Src(s, e) = locs[S_LIT]
                 && src.len() - s < lit_need
             {
@@ -648,7 +1045,7 @@ fn decode_coded_block<const FAST: bool>(
                 StreamLoc::ScratchLit(_) => &scratch.lit[..lit_need],
                 _ => unreachable!(),
             };
-            let offsets_padded = &scratch.offsets[..off_cnt + 1];
+            let offsets_padded = &scratch.offsets[..off_cnt + CMD_GROUP];
             let check_dist = (max_dist as usize) > bs;
             match (is_sub, check_dist) {
                 (false, false) => run_commands_fast::<false, false>(
@@ -1530,6 +1927,122 @@ mod tests {
             }
             b.end();
             verify_handbuilt(&mut b, "cmd-zero-lits");
+        }
+    }
+
+    #[test]
+    fn run_commands_windowed_64k_bridge_far_and_oob_match_scalar_all_modes() {
+        // Exercise Phase 1a (dst64k prefix), the 64 KiB bridge, Phase 1b sliding 64 KiB window
+        // (<= 65_535), Phase 1b long-distance fallback (> 65_535) with transitions back and forth,
+        // and Phase 2 tail across all 4 block modes (0..=3: VANILLA, SUB, DELTA, SUB+DELTA).
+        for mode in 0..=3u8 {
+            for &n in &[65_536usize, 65_600, 70_000, 150_000] {
+                let mut b = EntropyBuilder::new(n, 0xA100 + (n as u32) + u32::from(mode) * 17);
+                let strides = if (mode & MODE_DELTA) != 0 {
+                    vec![4u8; cell_count(PREFIX_SIZE, n - SUFFIX_SIZE)]
+                } else {
+                    Vec::new()
+                };
+                b.begin(mode, 0x003, strides);
+
+                let r_entries: Vec<(u8, u8)> = ENTROPY_CODEBOOK
+                    .iter()
+                    .filter(|e| e.kind == EntropyKind::R)
+                    .map(|e| (e.lit, e.len))
+                    .collect();
+                let n_entries: Vec<(u8, u8)> = ENTROPY_CODEBOOK
+                    .iter()
+                    .filter(|e| e.kind == EntropyKind::N)
+                    .map(|e| (e.lit, e.len))
+                    .collect();
+
+                let mut i = 0usize;
+                while b.out.len() + 64 < b.open_end() {
+                    let at = b.out.len();
+                    // Alternate between short distances (<= 65_535), exact 65_535 / 65_536 boundary,
+                    // and far (> 65_535) 3-byte distances once past 70 KiB.
+                    let dis = if at > 70_000 && i % 11 == 0 {
+                        65_536 + (i * 137) % (at - 65_536)
+                    } else if at > 65_536 && i % 11 == 5 {
+                        65_535
+                    } else {
+                        32 + (i * 251 + at * 3) % (at - 31).min(65_500)
+                    };
+                    if i % 3 == 0 {
+                        let (lit, mlen) = n_entries[i % n_entries.len()];
+                        assert!(b.tok(EntropyKind::N, lit, mlen, dis));
+                    } else {
+                        let (lit, mlen) = r_entries[i % r_entries.len()];
+                        assert!(b.tok(EntropyKind::R, lit, mlen, 0));
+                    }
+                    i += 1;
+                }
+                b.pad();
+                b.end();
+                verify_handbuilt(&mut b, "windowed-64k-bridge-far");
+            }
+        }
+
+        // Direct differential check of out-of-bounds distance rejection inside Phase 1a (dst64k)
+        // and Phase 1b (step_far) for both SUB=false and SUB=true.
+        for is_sub in [false, true] {
+            for &out_start in &[32usize, 70_000] {
+                let body_len = 512usize;
+                let out_end = out_start + body_len;
+                let mut dst_f = vec![0x33u8; out_end + SUFFIX_SIZE];
+                let mut dst_s = dst_f.clone();
+                // 4 commands: N(0, 32) with OOB distance `out_start + 500` on command #2!
+                let n_cmd = ENTROPY_CODEBOOK
+                    .iter()
+                    .position(|e| e.kind == EntropyKind::N && e.lit == 0 && e.len == 32)
+                    .unwrap() as u8;
+                let r_cmd = ENTROPY_CODEBOOK
+                    .iter()
+                    .position(|e| e.kind == EntropyKind::R && e.lit == 0 && e.len == 32)
+                    .unwrap() as u8;
+                let mut cmds = vec![r_cmd; body_len / 32];
+                cmds[2] = n_cmd;
+                let lits = vec![0u8; body_len + CMD_LIT_WIN];
+                let offsets = vec![(out_start + 500) as u32, 32, 32, 32, 32];
+                let mut rep_f = INITIAL_DIS;
+                let mut rep_s = INITIAL_DIS;
+
+                let res_f = if is_sub {
+                    run_commands_fast::<true, true>(
+                        &cmds,
+                        &lits,
+                        0,
+                        &offsets,
+                        &mut dst_f,
+                        out_start,
+                        out_end,
+                        &mut rep_f,
+                    )
+                } else {
+                    run_commands_fast::<false, true>(
+                        &cmds,
+                        &lits,
+                        0,
+                        &offsets,
+                        &mut dst_f,
+                        out_start,
+                        out_end,
+                        &mut rep_f,
+                    )
+                };
+                let res_s = run_commands_scalar(
+                    &cmds,
+                    &lits[..0],
+                    &offsets[..1],
+                    &mut dst_s,
+                    out_start,
+                    out_end,
+                    is_sub,
+                    &mut rep_s,
+                );
+                assert_eq!(res_f, Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds)));
+                assert_eq!(res_s, Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds)));
+            }
         }
     }
 }

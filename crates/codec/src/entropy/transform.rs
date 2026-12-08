@@ -16,6 +16,21 @@ pub fn sub_copy_scalar(dst: &mut [u8], out: usize, lits: &[u8], dist: usize) {
     }
 }
 
+/// Portable fixed-width 16-byte SUB literal reconstruction:
+/// `dst[dst_off + k] = lit[k].wrapping_add(dst[src_off + k])` for `k in 0..16`.
+///
+/// Always bit-for-bit identical to [`sub_copy_scalar`] on the first `lit_len <= 15` bytes
+/// (with `dst_off - src_off >= 32 >= 16` guaranteeing non-overlap).
+#[inline(always)]
+pub fn sub_copy16_portable(lit: &[u8; 16], dst: &mut [u8], src_off: usize, dst_off: usize) {
+    let hist: [u8; 16] = dst[src_off..src_off + 16].try_into().unwrap();
+    let mut sum = [0u8; 16];
+    for i in 0..16 {
+        sum[i] = lit[i].wrapping_add(hist[i]);
+    }
+    dst[dst_off..dst_off + 16].copy_from_slice(&sum);
+}
+
 /// Exact scalar oracle for in-place DELTA restoration over `dst[start..end]` with `stride`.
 ///
 /// Computes `dst[i] = dst[i].wrapping_add(dst[i - stride])` in strictly ascending order of `i`.
@@ -399,5 +414,30 @@ mod tests {
         assert_eq!(dec_scalar, orig);
         assert_eq!(dec_fast, orig);
         assert_eq!(dec_portable, orig);
+    }
+
+    #[test]
+    fn sub_copy16_portable_matches_scalar_oracle_across_lengths_and_distances() {
+        for &dist in &[32usize, 33, 47, 64, 255, 1024] {
+            let out = dist + 19;
+            let base: Vec<u8> = (0..out + 64)
+                .map(|i| ((i.wrapping_mul(173) ^ (i >> 2)).wrapping_add(0xC5)) as u8)
+                .collect();
+            let lit16: [u8; 16] = core::array::from_fn(|k| (0xF0u8).wrapping_add((k * 23) as u8));
+
+            for lit_len in 0..=15usize {
+                let mut exp = base.clone();
+                sub_copy_scalar(&mut exp, out, &lit16[..lit_len], dist);
+
+                let mut got = base.clone();
+                sub_copy16_portable(&lit16, &mut got, out - dist, out);
+
+                assert_eq!(
+                    &got[..out + lit_len],
+                    &exp[..out + lit_len],
+                    "sub_copy16_portable mismatch dist={dist} lit_len={lit_len}"
+                );
+            }
+        }
     }
 }

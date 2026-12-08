@@ -31,6 +31,24 @@ pub fn copy32_within<S: Simd>(simd: S, buf: &mut [u8], src_off: usize, dst_off: 
     v.store_slice(&mut buf[dst_off..dst_off + 32]);
 }
 
+/// Add 16 SUB literal residual bytes to 16 prior history bytes at `buf[src_off..src_off + 16]`
+/// and store the result at `buf[dst_off..dst_off + 16]` using `u8x16`.
+///
+/// Safe because Entropy's minimum match distance is `32 >= 16`, so source and destination
+/// never overlap.
+#[inline(always)]
+pub fn sub_copy16_within<S: Simd>(
+    simd: S,
+    lit: &[u8; 16],
+    buf: &mut [u8],
+    src_off: usize,
+    dst_off: usize,
+) {
+    let lv = u8x16::from_slice(simd, lit);
+    let hv = u8x16::from_slice(simd, &buf[src_off..src_off + 16]);
+    (lv + hv).store_slice(&mut buf[dst_off..dst_off + 16]);
+}
+
 /// Number of 32-bit slots in a Level-3 cache-line bucket row.
 pub const ROW_WID: usize = 16;
 
@@ -1878,5 +1896,36 @@ mod tests {
             assert_eq!(gen_max, exp_max);
             assert_eq!(gen_out, exp);
         }
+    }
+
+    #[test]
+    fn sub_copy16_within_simd_matches_scalar_oracle() {
+        use alloc::vec::Vec;
+        use crate::entropy::transform::sub_copy_scalar;
+
+        let level = Level::new();
+        dispatch!(level, simd => {
+            for &dist in &[32usize, 33, 48, 64, 512] {
+                let out = dist + 27;
+                let base: Vec<u8> = (0..out + 64)
+                    .map(|i| (i.wrapping_mul(97).wrapping_add(0x81) ^ (i >> 3)) as u8)
+                    .collect();
+                let lit16: [u8; 16] = core::array::from_fn(|k| 0xFFu8.wrapping_sub((k * 19) as u8));
+
+                for lit_len in 0..=15usize {
+                    let mut exp = base.clone();
+                    sub_copy_scalar(&mut exp, out, &lit16[..lit_len], dist);
+
+                    let mut got = base.clone();
+                    sub_copy16_within(simd, &lit16, &mut got, out - dist, out);
+
+                    assert_eq!(
+                        &got[..out + lit_len],
+                        &exp[..out + lit_len],
+                        "simd sub_copy16_within mismatch dist={dist} lit_len={lit_len}"
+                    );
+                }
+            }
+        });
     }
 }
