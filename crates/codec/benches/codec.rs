@@ -284,7 +284,7 @@ fn bench_codec(c: &mut Criterion) {
         }
     }
 
-    // Rust encode benchmarks for all implemented Light + Heavy levels (standalone, no oracle required).
+    // Rust encode benchmarks for all implemented Light + Heavy + Entropy levels (standalone, no oracle required).
     for level in [
         Level::L1,
         Level::L2,
@@ -292,6 +292,7 @@ fn bench_codec(c: &mut Criterion) {
         Level::L4,
         Level::L5,
         Level::L6,
+        Level::L11,
     ] {
         if levels_filter.contains(&level.as_u8()) {
             for spec in fixtures::STANDARD_FIXTURES {
