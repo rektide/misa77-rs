@@ -43,7 +43,7 @@ enum Command {
         /// Output path (- for stdout).
         #[arg(short, long)]
         output: PathBuf,
-        /// Compression level (1-6, 11-13; currently implemented: 1-6, 11-12).
+        /// Compression level (1-6, 11-13).
         #[arg(short, long, default_value = "3")]
         level: i32,
         /// Overwrite existing output file instead of refusing to clobber.

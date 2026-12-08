@@ -1,4 +1,4 @@
-//! Entropy format encoders (Level 11 `fast`, Level 12 `mid`, and shared hash tables).
+//! Entropy format encoders (Level 11 `fast`, Level 12 `mid`, Level 13 `optimal`, and shared hash tables).
 
 use alloc::{boxed::Box, vec::Vec};
 
@@ -7,9 +7,11 @@ use crate::entropy::{encode::hash_tables::Row8, writer::EntropyBlockCoder};
 pub mod fast;
 pub mod hash_tables;
 pub mod mid;
+pub mod optimal;
 
 pub use fast::encode_l11;
 pub use mid::{encode_l12, encode_l12_scalar};
+pub use optimal::{encode_l13, encode_l13_scalar};
 
 /// Reusable scratch workspace for Entropy encoders (Levels 11–13).
 ///
@@ -25,6 +27,7 @@ pub struct EntropyEncodeScratch {
     pub(crate) lit_pre: Vec<u32>,
     pub(crate) sub_lit_pre: Vec<u32>,
     pub(crate) mid: Option<Box<mid::MidScratch>>,
+    pub(crate) optimal: Option<Box<optimal::OptimalScratch>>,
 }
 
 impl EntropyEncodeScratch {
@@ -39,6 +42,7 @@ impl EntropyEncodeScratch {
             lit_pre: Vec::new(),
             sub_lit_pre: Vec::new(),
             mid: None,
+            optimal: None,
         }
     }
 
@@ -81,5 +85,9 @@ impl EntropyEncodeScratch {
 
     pub(crate) fn prepare_mid(&mut self) -> &mut mid::MidScratch {
         self.mid.get_or_insert_with(Box::default)
+    }
+
+    pub(crate) fn prepare_optimal(&mut self) -> &mut optimal::OptimalScratch {
+        self.optimal.get_or_insert_with(Box::default)
     }
 }

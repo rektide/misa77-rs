@@ -188,20 +188,6 @@ impl Encoder {
         self.config.level
     }
 
-    const fn is_level_supported(level: Level) -> bool {
-        matches!(
-            level,
-            Level::L1
-                | Level::L2
-                | Level::L3
-                | Level::L4
-                | Level::L5
-                | Level::L6
-                | Level::L11
-                | Level::L12
-        )
-    }
-
     /// Encode `src` into a raw `misa77` stream in `dst`, returning exact bytes written.
     pub fn encode_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
         crate::zone!("misa77.compress");
@@ -214,15 +200,12 @@ impl Encoder {
             Level::L6 => heavy::encode_l6(src, dst, &mut self.heavy_scratch),
             Level::L11 => entropy::encode_l11(src, dst, &mut self.entropy_scratch),
             Level::L12 => entropy::encode_l12(src, dst, &mut self.entropy_scratch),
-            other => Err(Error::UnsupportedLevel(other)),
+            Level::L13 => entropy::encode_l13(src, dst, &mut self.entropy_scratch),
         }
     }
 
     /// Encode `src` into a raw `misa77` stream in `dst`, reusing its capacity when sufficient.
     pub fn encode_into_vec(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<usize, Error> {
-        if !Self::is_level_supported(self.config.level) {
-            return Err(Error::UnsupportedLevel(self.config.level));
-        }
         let bound_u64 = compress_bound(src.len() as u64, self.config.level)?;
         let bound = usize::try_from(bound_u64)
             .map_err(|_| Error::SourceTooLarge(src.len() as u64))?;
@@ -234,9 +217,6 @@ impl Encoder {
 
     /// Encode `src` into an `MSA7` `.misa77` container in `dst`, returning exact bytes written.
     pub fn encode_container_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        if !Self::is_level_supported(self.config.level) {
-            return Err(Error::UnsupportedLevel(self.config.level));
-        }
         if dst.len() < CONTAINER_HEADER_SIZE {
             let bound = compress_bound(src.len() as u64, self.config.level)
                 .ok()
@@ -271,9 +251,6 @@ impl Encoder {
         src: &[u8],
         dst: &mut Vec<u8>,
     ) -> Result<usize, Error> {
-        if !Self::is_level_supported(self.config.level) {
-            return Err(Error::UnsupportedLevel(self.config.level));
-        }
         let bound_u64 = compress_bound(src.len() as u64, self.config.level)?;
         let bound = usize::try_from(bound_u64)
             .ok()
@@ -292,7 +269,7 @@ mod tests {
     use crate::{fixtures, wire::ContainerVersion};
 
     #[test]
-    fn encoder_api_container_and_unsupported_levels() {
+    fn encoder_api_container_and_all_nine_levels() {
         let plain = fixtures::ramp256();
         let cfg = EncodeConfig { level: Level::L3 };
 
@@ -310,7 +287,7 @@ mod tests {
         assert_eq!(decoded, plain);
 
         let mut enc = Encoder::new(cfg);
-        for implemented in [
+        for level in [
             Level::L1,
             Level::L2,
             Level::L3,
@@ -319,25 +296,17 @@ mod tests {
             Level::L6,
             Level::L11,
             Level::L12,
+            Level::L13,
         ] {
-            enc.set_level(implemented);
-            let cont = encode_container_vec(&plain, EncodeConfig { level: implemented }).unwrap();
+            enc.set_level(level);
+            let mut raw_buf = Vec::new();
+            enc.encode_into_vec(&plain, &mut raw_buf).unwrap();
+            let decoded_raw = decode_vec(&raw_buf, DecodeConfig::default()).unwrap();
+            assert_eq!(decoded_raw, plain);
+
+            let cont = encode_container_vec(&plain, EncodeConfig { level }).unwrap();
             let decoded = decode_container_vec(&cont, DecodeConfig::default()).unwrap();
             assert_eq!(decoded, plain);
         }
-        let unimpl = Level::L13;
-        enc.set_level(unimpl);
-        assert_eq!(
-            enc.encode_into(&plain, &mut [0u8; 512]),
-            Err(Error::UnsupportedLevel(unimpl))
-        );
-        assert_eq!(
-            encode_vec(&plain, EncodeConfig { level: unimpl }),
-            Err(Error::UnsupportedLevel(unimpl))
-        );
-        assert_eq!(
-            encode_container_vec(&plain, EncodeConfig { level: unimpl }),
-            Err(Error::UnsupportedLevel(unimpl))
-        );
     }
 }
