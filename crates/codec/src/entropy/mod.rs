@@ -6,6 +6,7 @@
 
 pub mod decode;
 pub mod huffman;
+pub mod huffman_enc;
 pub mod offset;
 pub mod transform;
 
