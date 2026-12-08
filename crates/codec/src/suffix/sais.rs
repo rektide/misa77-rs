@@ -11,8 +11,8 @@ const EMPTY: i32 = -1;
 /// Reusable scratch buffers for linear-time SA-IS suffix array construction.
 #[derive(Debug, Default)]
 pub struct SaisScratch {
-    /// Widened normalized input buffer (`0..k`) for the top-level call.
-    s32: Vec<i32>,
+    /// Compact top-level `(byte << 1) | type` array (`u16` halves cache footprint vs `u32`).
+    st16: Vec<u16>,
     /// Disjoint recursion pool of packed `(symbol << 1) | type` entries (`1 = S`, `0 = L`).
     st_pool: Vec<u32>,
     /// Disjoint recursion pool of bucket prefix sums (`k + 1` entries per level).
@@ -21,7 +21,7 @@ pub struct SaisScratch {
     lms_pool: Vec<u32>,
     /// Temporary LMS substring name table (`(n + 1) / 2` entries).
     nm: Vec<i32>,
-    /// Shared per-symbol bucket write cursors.
+    /// Shared per-symbol bucket write cursors for recursive levels.
     bkt: Vec<u32>,
 }
 
@@ -30,7 +30,7 @@ impl SaisScratch {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            s32: Vec::new(),
+            st16: Vec::new(),
             st_pool: Vec::new(),
             cnt_pool: Vec::new(),
             lms_pool: Vec::new(),
@@ -40,6 +40,10 @@ impl SaisScratch {
     }
 
     /// Build the suffix array `sa[0..src.len()]` of `src`.
+    ///
+    /// Specializes the top-level byte pass directly on `src: &[u8]` with a compact
+    /// `u16` `(byte << 1) | type` array and stack `[u32; 257]` bucket cursors, avoiding
+    /// input widening and halving random-access `st` cache pressure during induction.
     ///
     /// Panics if `sa.len() < src.len()` or `src.len() > i32::MAX as usize`.
     pub fn build_sa(&mut self, src: &[u8], sa: &mut [i32]) {
@@ -54,29 +58,173 @@ impl SaisScratch {
             return;
         }
 
-        let mut mn = src[0];
-        let mut mx = src[0];
-        for &b in &src[1..] {
-            if b < mn {
-                mn = b;
+        let lms_end = n / 2 + 1;
+        let nm_need = n.div_ceil(2);
+        if self.st16.len() < n {
+            self.st16.resize(n, 0);
+        }
+        if self.lms_pool.len() < lms_end {
+            self.lms_pool.resize(lms_end, 0);
+        }
+        if self.nm.len() < nm_need {
+            self.nm.resize(nm_need, 0);
+        }
+
+        // Classify L/S types, compute byte frequencies, and collect LMS indices in reverse text order.
+        let mut cnt = [0u32; 257];
+        let lcnt = {
+            let st = &mut self.st16[..n];
+            let lms = &mut self.lms_pool[..lms_end];
+
+            let mut next_b = src[n - 1];
+            st[n - 1] = u16::from(next_b) << 1;
+            cnt[usize::from(next_b)] += 1;
+
+            let mut lcnt = 0usize;
+            let mut t = 0u16;
+            for i in (0..n - 1).rev() {
+                let b = src[i];
+                cnt[usize::from(b)] += 1;
+
+                let tn = t;
+                t = if b < next_b {
+                    1
+                } else if b > next_b {
+                    0
+                } else {
+                    t
+                };
+                next_b = b;
+                st[i] = (u16::from(b) << 1) | t;
+
+                // i + 1 is LMS iff type[i + 1] == S (1) and type[i] == L (0).
+                lms[lcnt] = (i + 1) as u32;
+                lcnt += usize::from(tn & (t ^ 1));
             }
-            if b > mx {
-                mx = b;
+
+            let mut acc = 0u32;
+            for c in &mut cnt {
+                let x = *c;
+                *c = acc;
+                acc += x;
+            }
+            lcnt
+        };
+
+        // Stage 1: induce and sort LMS substrings.
+        let sa = &mut sa[..n];
+        sa.fill(EMPTY);
+        if lcnt == 0 {
+            induce_u16(&self.st16[..n], &cnt, sa);
+            return;
+        }
+
+        {
+            let st = &self.st16[..n];
+            let lms = &self.lms_pool[..lcnt];
+            let mut bk = cnt;
+            for &pos_u32 in lms {
+                let sym_next = ((st[pos_u32 as usize] >> 1) as usize & 255) + 1;
+                bk[sym_next] -= 1;
+                sa[bk[sym_next] as usize] = pos_u32 as i32;
+            }
+            induce_u16(st, &cnt, sa);
+        }
+
+        // Compact sorted LMS positions into `sa[0..lcnt]`.
+        {
+            let st = &self.st16[..n];
+            let mut w = 0usize;
+            for i in 0..n {
+                let j = sa[i];
+                if j > 0 {
+                    let ju = j as usize;
+                    if (st[ju] & 1) != 0 && (st[ju - 1] & 1) == 0 {
+                        sa[w] = j;
+                        w += 1;
+                    }
+                }
+            }
+            debug_assert_eq!(w, lcnt);
+        }
+
+        // Assign lexicographic names to sorted LMS substrings.
+        let label = {
+            let st = &self.st16[..n];
+            let names = &mut self.nm[..nm_need];
+            let mut prev = sa[0] as usize;
+            let mut label = 1usize;
+            names[prev >> 1] = 0;
+
+            for &cur_i32 in &sa[1..lcnt] {
+                let cur = cur_i32 as usize;
+                let mut eq = true;
+                let mut d = 0usize;
+                loop {
+                    let px = prev + d;
+                    let qx = cur + d;
+                    if px == n || qx == n || st[px] != st[qx] {
+                        eq = false;
+                        break;
+                    }
+                    if d > 0 {
+                        let pe = (st[px] & 1) != 0 && (st[px - 1] & 1) == 0;
+                        let qe = (st[qx] & 1) != 0 && (st[qx - 1] & 1) == 0;
+                        if pe && qe {
+                            break;
+                        }
+                        if pe != qe {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    d += 1;
+                }
+                if !eq {
+                    label += 1;
+                }
+                names[cur >> 1] = (label - 1) as i32;
+                prev = cur;
+            }
+            label
+        };
+
+        // Build the reduced string in `sa[n - lcnt..n]` in text order (`lms` reversed).
+        {
+            let lms = &self.lms_pool[..lcnt];
+            let names = &self.nm[..nm_need];
+            let rs = &mut sa[n - lcnt..n];
+            for i in 0..lcnt {
+                rs[i] = names[(lms[lcnt - 1 - i] as usize) >> 1];
             }
         }
 
-        // Move `s32` out temporarily so `self` can be borrowed mutably by `core`.
-        let mut s32 = core::mem::take(&mut self.s32);
-        if s32.len() < n {
-            s32.resize(n, 0);
-        }
-        for (dst, &b) in s32[..n].iter_mut().zip(src.iter()) {
-            *dst = i32::from(b - mn);
+        // Recursively sort LMS suffixes (or invert directly if all names are unique).
+        if label < lcnt {
+            let (sa_head, rs_tail) = sa.split_at_mut(n - lcnt);
+            self.core(rs_tail, &mut sa_head[..lcnt], label, 0, 0, lms_end);
+        } else {
+            let (sa_head, rs_tail) = sa.split_at_mut(n - lcnt);
+            for (i, &name) in rs_tail.iter().enumerate() {
+                sa_head[name as usize] = i as i32;
+            }
         }
 
-        let k = usize::from(mx - mn) + 1;
-        self.core(&s32[..n], &mut sa[..n], k, 0, 0, 0);
-        self.s32 = s32;
+        // Stage 2: place LMS suffixes in exact sorted order and run final induction.
+        sa[lcnt..n].fill(EMPTY);
+        let st = &self.st16[..n];
+        let lms = &self.lms_pool[..lcnt];
+        let mut bk = cnt;
+
+        for i in (0..lcnt).rev() {
+            let lms_rank = sa[i] as usize;
+            let j = lms[lcnt - 1 - lms_rank] as usize;
+            sa[i] = EMPTY;
+            let sym_next = ((st[j] >> 1) as usize & 255) + 1;
+            bk[sym_next] -= 1;
+            sa[bk[sym_next] as usize] = j as i32;
+        }
+        induce_u16(st, &cnt, sa);
     }
 
     /// Build both the suffix array `sa[0..src.len()]` and its inverse permutation
@@ -300,6 +448,50 @@ impl SaisScratch {
             sa[bk[sym_next] as usize] = j as i32;
         }
         induce(st, cnt, bk, sa);
+    }
+}
+
+/// Top-level byte-alphabet induced sorting pass with compact `u16` `st` and stack cursors.
+#[inline]
+fn induce_u16(st: &[u16], cnt: &[u32; 257], sa: &mut [i32]) {
+    let n = sa.len();
+    assert_eq!(st.len(), n);
+
+    // Induce L-type suffixes from left to right.
+    let mut bk = *cnt;
+    let last_sym = (st[n - 1] >> 1) as usize & 255;
+    let p = bk[last_sym] as usize;
+    bk[last_sym] += 1;
+    sa[p] = (n - 1) as i32;
+
+    for i in 0..n {
+        let j = sa[i];
+        if j > 0 {
+            let jm1 = (j - 1) as usize;
+            let v = st[jm1];
+            if (v & 1) == 0 {
+                let sym = (v >> 1) as usize & 255;
+                let dst = bk[sym] as usize;
+                bk[sym] += 1;
+                sa[dst] = j - 1;
+            }
+        }
+    }
+
+    // Induce S-type suffixes from right to left.
+    bk = *cnt;
+    for i in (0..n).rev() {
+        let j = sa[i];
+        if j > 0 {
+            let jm1 = (j - 1) as usize;
+            let v = st[jm1];
+            if (v & 1) != 0 {
+                let sym_next = ((v >> 1) as usize & 255) + 1;
+                bk[sym_next] -= 1;
+                let dst = bk[sym_next] as usize;
+                sa[dst] = j - 1;
+            }
+        }
     }
 }
 
