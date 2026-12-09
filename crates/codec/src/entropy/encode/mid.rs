@@ -58,6 +58,29 @@ const LANES: usize = 8;
 const DP_SLACK: usize = 48;
 const DP_STAGGER: usize = 168;
 
+const TABLE_BATCH: usize = 32;
+const BLOOM_WORDS: usize = 16;
+const BLOOM_MASK: usize = BLOOM_WORDS * 64 - 1;
+
+const _: () = {
+    assert!(TABLE_BATCH == MIN_DIS);
+};
+
+#[inline(always)]
+fn bloom_set(m: &mut [u64; BLOOM_WORDS], idx: usize) {
+    let b1 = idx & BLOOM_MASK;
+    let b2 = ((idx >> 7) ^ (idx >> 13)) & BLOOM_MASK;
+    m[b1 >> 6] |= 1u64 << (b1 & 63);
+    m[b2 >> 6] |= 1u64 << (b2 & 63);
+}
+
+#[inline(always)]
+fn bloom_test(m: &[u64; BLOOM_WORDS], idx: usize) -> bool {
+    let b1 = idx & BLOOM_MASK;
+    let b2 = ((idx >> 7) ^ (idx >> 13)) & BLOOM_MASK;
+    ((m[b1 >> 6] >> (b1 & 63)) & (m[b2 >> 6] >> (b2 & 63)) & 1) != 0
+}
+
 const _: () = {
     assert!(ENC_WINDOW < (1u32 << 24));
     assert!(SKIP_TAIL <= SKIP_MIN_LEN);
@@ -292,7 +315,7 @@ impl<S: fearless_simd::Simd> MidKernel for crate::light::encode::SimdLcp<S> {
         let new_key = u32x8::splat(simd, base) + u32x8::from_slice(simd, prices);
         let new_rep = u32x8::splat(simd, dis);
         let new_step =
-            u32x8::splat(simd, step_base) | (u32x8::splat(simd, len) + u32x8::from_slice(simd, &LANE_OFFS));
+            u32x8::splat(simd, step_base | len) + u32x8::from_slice(simd, &LANE_OFFS);
 
         let k0 = u32x8::from_slice(simd, key0);
         let r0 = u32x8::from_slice(simd, rep0);
@@ -340,7 +363,7 @@ struct DpSlices<'a> {
 }
 
 impl<'a> DpSlices<'a> {
-    fn from_mem(dp_mem: &'a mut [u32], dp_stride: usize) -> Self {
+    fn from_mem(dp_mem: &'a mut [u32], dp_stride: usize, dp_len: usize) -> Self {
         let (key0, rest) = dp_mem.split_at_mut(dp_stride);
         let (rep0, rest) = rest.split_at_mut(dp_stride);
         let (step0, rest) = rest.split_at_mut(dp_stride);
@@ -348,12 +371,12 @@ impl<'a> DpSlices<'a> {
         let (rep1, rest) = rest.split_at_mut(dp_stride);
         let (step1, _) = rest.split_at_mut(dp_stride);
         Self {
-            key0,
-            rep0,
-            step0,
-            key1,
-            rep1,
-            step1,
+            key0: &mut key0[..dp_len],
+            rep0: &mut rep0[..dp_len],
+            step0: &mut step0[..dp_len],
+            key1: &mut key1[..dp_len],
+            rep1: &mut rep1[..dp_len],
+            step1: &mut step1[..dp_len],
         }
     }
 
@@ -391,7 +414,11 @@ impl<'a> DpSlices<'a> {
         first_len: u32,
         last_len: u32,
     ) {
+        let last_len = last_len.min(ALL_LENS);
         let mut len = first_len;
+        let mut dummy_k1 = [0u32; LANES];
+        let mut dummy_r1 = [0u32; LANES];
+        let mut dummy_s1 = [0u32; LANES];
         while len <= last_len {
             let q = i + len as usize;
             let valid_cnt = (last_len - len + 1).min(LANES as u32);
@@ -401,13 +428,29 @@ impl<'a> DpSlices<'a> {
             let k0: &mut [u32; LANES] = (&mut self.key0[q..q + LANES]).try_into().unwrap();
             let r0: &mut [u32; LANES] = (&mut self.rep0[q..q + LANES]).try_into().unwrap();
             let s0: &mut [u32; LANES] = (&mut self.step0[q..q + LANES]).try_into().unwrap();
-            let k1: &mut [u32; LANES] = (&mut self.key1[q..q + LANES]).try_into().unwrap();
-            let r1: &mut [u32; LANES] = (&mut self.rep1[q..q + LANES]).try_into().unwrap();
-            let s1: &mut [u32; LANES] = (&mut self.step1[q..q + LANES]).try_into().unwrap();
-
-            kernel.relax_chunk::<WITH_SECOND>(
-                k0, r0, s0, k1, r1, s1, base, prices, dis, step_base, len, valid_cnt,
-            );
+            if WITH_SECOND {
+                let k1: &mut [u32; LANES] = (&mut self.key1[q..q + LANES]).try_into().unwrap();
+                let r1: &mut [u32; LANES] = (&mut self.rep1[q..q + LANES]).try_into().unwrap();
+                let s1: &mut [u32; LANES] = (&mut self.step1[q..q + LANES]).try_into().unwrap();
+                kernel.relax_chunk::<true>(
+                    k0, r0, s0, k1, r1, s1, base, prices, dis, step_base, len, valid_cnt,
+                );
+            } else {
+                kernel.relax_chunk::<false>(
+                    k0,
+                    r0,
+                    s0,
+                    &mut dummy_k1,
+                    &mut dummy_r1,
+                    &mut dummy_s1,
+                    base,
+                    prices,
+                    dis,
+                    step_base,
+                    len,
+                    valid_cnt,
+                );
+            }
             len += LANES as u32;
         }
     }
@@ -454,40 +497,10 @@ impl<'a, K: MidKernel> MidEncoder<'a, K> {
     }
 
     #[inline(always)]
-    fn insert_upto(&mut self, p: usize) {
-        if self.next_ins + MIN_DIS > p {
-            return;
-        }
-        let end = p - MIN_DIS + 1;
-        let h3_bits = self.h3_bits;
-        let h4_bits = self.h4_bits;
-        let h8_bits = self.h8_bits;
-        let h16_bits = self.h16_bits;
-        let src = self.src;
-        let mid = self.scratch.mid.as_deref_mut().unwrap();
-        let h3_tab = &mut mid.h3_tab;
-        let h4_tab = &mut mid.h4_tab;
-        let h8_tab = &mut mid.h8_tab;
-        let h16_tab = &mut mid.h16_tab;
-
-        for q in self.next_ins..end {
-            let w = load_u64_le(src, q);
-            let w2 = load_u64_le(src, q + 8);
-            let h4 = hash4(w, h4_bits);
-            let h8 = hash8(w, h8_bits);
-            let h16 = hash16(w, w2, h16_bits);
-
-            h3_tab[hash3(w, h3_bits)] = q as u32;
-            h4_tab[(h4 >> 8) as usize] = slot(h4, q);
-            push_row(&mut h8_tab[(h8 >> 8) as usize].0, slot(h8, q));
-            push_row(&mut h16_tab[(h16 >> 8) as usize].0, slot(h16, q));
-        }
-        self.next_ins = end;
-    }
-
-    #[inline(always)]
-    fn slot_len(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn slot_len_with(
+        kernel: &K,
+        src: &[u8],
         p: usize,
         dis: u32,
         ok: bool,
@@ -498,80 +511,44 @@ impl<'a, K: MidKernel> MidEncoder<'a, K> {
         let valid = ok
             && dis.wrapping_sub(MIN_DIS as u32) <= ENC_WINDOW - MIN_DIS as u32
             && (dis as usize) <= p;
-        let cand = if valid { p - dis as usize } else { p };
-        let limit = if valid { max_len } else { 0 };
-        let len = mlen_loaded(&self.kernel, self.src, p, cand, head, limit) as u32;
+        if !valid {
+            return 0;
+        }
+        let cand = p - dis as usize;
+        let len = mlen_loaded(kernel, src, p, cand, head, max_len) as u32;
         if len >= floor_len { len } else { 0 }
-    }
-
-    #[inline(always)]
-    fn query(
-        &mut self,
-        p: usize,
-        max_len: usize,
-        len_out: &mut [u32; SLOT_CNT],
-        dis_out: &mut [u32; SLOT_CNT],
-    ) {
-        self.insert_upto(p);
-
-        let w = load_u64_le(self.src, p);
-        let w2 = load_u64_le(self.src, p + 8);
-        let head = self
-            .kernel
-            .load_query(self.src[p..p + 32].try_into().unwrap());
-
-        let h3_bits = self.h3_bits;
-        let h4_bits = self.h4_bits;
-        let h8_bits = self.h8_bits;
-        let h16_bits = self.h16_bits;
-        let h4 = hash4(w, h4_bits);
-        let h8 = hash8(w, h8_bits);
-        let h16 = hash16(w, w2, h16_bits);
-
-        let (v3, v4, r8, r16) = {
-            let mid = self.scratch.mid.as_deref().unwrap();
-            (
-                mid.h3_tab[hash3(w, h3_bits)],
-                mid.h4_tab[(h4 >> 8) as usize],
-                mid.h8_tab[(h8 >> 8) as usize].0,
-                mid.h16_tab[(h16 >> 8) as usize].0,
-            )
-        };
-
-        // Slot 0: 3-byte hash table (untagged full position).
-        let d3 = (p as u32).wrapping_sub(v3);
-        let l3 = self.slot_len(p, d3, true, head, max_len, 3);
-        len_out[0] = if l3 == 3 && min_len(d3) > 3 { 0 } else { l3 };
-        dis_out[0] = d3;
-
-        // Slot 1: 4-byte tagged hash table.
-        let d4 = (p as u32).wrapping_sub(v4) & PMASK;
-        len_out[1] = self.slot_len(p, d4, (v4 >> 24) == (h4 & 255), head, max_len, 4);
-        dis_out[1] = d4;
-
-        // Slots 2..6: 8-byte tagged 4-way hash table.
-        let tag8 = h8 & 255;
-        for (x, &v) in r8.iter().enumerate() {
-            let d = (p as u32).wrapping_sub(v) & PMASK;
-            len_out[2 + x] = self.slot_len(p, d, (v >> 24) == tag8, head, max_len, 4);
-            dis_out[2 + x] = d;
-        }
-
-        // Slots 6..8: 16-byte tagged 2-way hash table.
-        let tag16 = h16 & 255;
-        for (x, &v) in r16.iter().enumerate() {
-            let d = (p as u32).wrapping_sub(v) & PMASK;
-            len_out[2 + ROW8_MID + x] = self.slot_len(p, d, (v >> 24) == tag16, head, max_len, 4);
-            dis_out[2 + ROW8_MID + x] = d;
-        }
     }
 
     #[inline(always)]
     fn table_pass(&mut self, bs: usize, be: usize) {
         crate::zone!("entropy.encode.find_matches");
         let block_len = be - bs;
+        let h3_bits = self.h3_bits;
+        let h4_bits = self.h4_bits;
+        let h8_bits = self.h8_bits;
+        let h16_bits = self.h16_bits;
+        let h3_mask = (1usize << h3_bits) - 1;
+        let h4_mask = (1usize << h4_bits) - 1;
+        let h8_mask = (1usize << h8_bits) - 1;
+        let h16_mask = (1usize << h16_bits) - 1;
+
+        let src = self.src;
+        let kernel = &self.kernel;
+        let mid = self.scratch.mid.as_deref_mut().unwrap();
+        mid.nice_at.clear();
+
+        let h3_tab = &mut mid.h3_tab[..=h3_mask];
+        let h4_tab = &mut mid.h4_tab[..=h4_mask];
+        let h8_tab = &mut mid.h8_tab[..=h8_mask];
+        let h16_tab = &mut mid.h16_tab[..=h16_mask];
+        let cands = &mut mid.cands[..(SLOT_CNT + 1) * block_len + 1];
+        let cand_at = &mut mid.cand_at[..=block_len];
+        let back_len = &mut mid.back_len[..block_len];
+        let back_dis = &mut mid.back_dis[..block_len];
+        let nice_at = &mut mid.nice_at;
+
+        let mut next_ins = self.next_ins;
         let mut cnt = 0usize;
-        self.scratch.mid.as_deref_mut().unwrap().nice_at.clear();
 
         let mut force_pos = 0u32;
         let mut force_len = 0u32;
@@ -579,92 +556,315 @@ impl<'a, K: MidKernel> MidEncoder<'a, K> {
         let mut skip_lo = 0u32;
         let mut skip_hi = 0u32;
 
-        let mut len = [0u32; SLOT_CNT];
-        let mut dis = [0u32; SLOT_CNT];
+        // Per-batch query scratch (kept on stack in L1 cache).
+        let mut q_idx3 = [0u32; TABLE_BATCH];
+        let mut q_h4 = [0u32; TABLE_BATCH];
+        let mut q_h8 = [0u32; TABLE_BATCH];
+        let mut q_h16 = [0u32; TABLE_BATCH];
+        let mut q_v3 = [0u32; TABLE_BATCH];
+        let mut q_v4 = [0u32; TABLE_BATCH];
+        let mut q_r8 = [[0u32; ROW8_MID]; TABLE_BATCH];
+        let mut q_r16 = [[0u32; ROW16_MID]; TABLE_BATCH];
 
-        for i_usize in 0..block_len {
-            let i = i_usize as u32;
-            let p = bs + i_usize;
-            {
-                let mid = self.scratch.mid.as_deref_mut().unwrap();
-                mid.cand_at[i_usize] = cnt as u32;
-                mid.back_len[i_usize] = 0;
-            }
+        // Saved hashes for the trailing `MIN_DIS` positions of the previous batch
+        // so consecutive batches compute each position's hashes only once.
+        let mut prev_idx3 = [0u32; MIN_DIS];
+        let mut prev_h4 = [0u32; MIN_DIS];
+        let mut prev_h8 = [0u32; MIN_DIS];
+        let mut prev_h16 = [0u32; MIN_DIS];
+        let mut prev_end = 0usize;
 
-            if i >= skip_lo && i < skip_hi {
-                let rest = force_len - (i - force_pos);
-                let mid = self.scratch.mid.as_deref_mut().unwrap();
-                mid.cands[cnt] = Cand {
-                    first_dis: force_dis | (WHOLE_ONLY << 24),
-                    len: rest,
-                };
-                cnt += usize::from(rest >= min_len(force_dis));
+        let mut i0 = 0usize;
+        while i0 < block_len {
+            let i0_u32 = i0 as u32;
+            if i0_u32 >= skip_lo && i0_u32 < skip_hi {
+                let skip_end = (skip_hi as usize).min(block_len);
+                let ok_min = min_len(force_dis);
+                let fd = force_dis | (WHOLE_ONLY << 24);
+                for i_usize in i0..skip_end {
+                    cand_at[i_usize] = cnt as u32;
+                    back_len[i_usize] = 0;
+                    let rest = force_len - (i_usize as u32 - force_pos);
+                    cands[cnt] = Cand {
+                        first_dis: fd,
+                        len: rest,
+                    };
+                    cnt += usize::from(rest >= ok_min);
+                }
+                i0 = skip_end;
                 continue;
             }
 
-            self.query(p, be - p, &mut len, &mut dis);
+            let p0 = bs + i0;
+            let b = TABLE_BATCH.min(block_len - i0);
 
-            let mut best_len = 0u32;
-            let mut best_dis = 0u32;
-            let mut has_force_dis = false;
-
-            let src = self.src;
-            let mid = self.scratch.mid.as_deref_mut().unwrap();
-            for j in 0..SLOT_CNT {
-                let l = len[j];
-                let d = dis[j];
-                let first_len = min_len(d);
-                let ok = l >= first_len;
-                mid.cands[cnt] = Cand {
-                    first_dis: d | (first_len << 24),
-                    len: l,
-                };
-                cnt += usize::from(ok);
-
-                if l > best_len || (l == best_len && d < best_dis) {
-                    best_len = l;
-                    best_dis = d;
+            // Catch up any deferred inserts before `p0 - MIN_DIS` (e.g. after a long skip).
+            let ins_start = p0 - MIN_DIS;
+            if next_ins < ins_start {
+                let mut q0 = next_ins;
+                while q0 < ins_start {
+                    let chunk = TABLE_BATCH.min(ins_start - q0);
+                    for j in 0..chunk {
+                        let q = q0 + j;
+                        let w = load_u64_le(src, q);
+                        let w2 = load_u64_le(src, q + 8);
+                        q_idx3[j] = hash3(w, h3_bits) as u32;
+                        q_h4[j] = hash4(w, h4_bits);
+                        q_h8[j] = hash8(w, h8_bits);
+                        q_h16[j] = hash16(w, w2, h16_bits);
+                    }
+                    for j in 0..chunk {
+                        let q = q0 + j;
+                        h3_tab[(q_idx3[j] as usize) & h3_mask] = q as u32;
+                        let h4 = q_h4[j];
+                        h4_tab[((h4 >> 8) as usize) & h4_mask] = slot(h4, q);
+                        let h8 = q_h8[j];
+                        push_row(&mut h8_tab[((h8 >> 8) as usize) & h8_mask].0, slot(h8, q));
+                        let h16 = q_h16[j];
+                        push_row(
+                            &mut h16_tab[((h16 >> 8) as usize) & h16_mask].0,
+                            slot(h16, q),
+                        );
+                    }
+                    q0 += chunk;
                 }
-                has_force_dis |= l != 0 && d == force_dis;
+                next_ins = ins_start;
+            }
+            debug_assert_eq!(next_ins, ins_start);
 
-                if ok && p >= (d as usize) + 8 {
-                    let x = load_u64_le(src, p - 8) ^ load_u64_le(src, p - 8 - d as usize);
-                    let back = (x.leading_zeros() >> 3).min(i).min(BACK_MAX);
-                    for k in 1..=back {
-                        let idx = i_usize - k as usize;
-                        if mid.back_len[idx] < l + k {
-                            mid.back_len[idx] = l + k;
-                            mid.back_dis[idx] = d;
+            // Phase 1a: compute query hashes for `p0..p0 + b` and build bloom masks.
+            let mut m3 = [0u64; BLOOM_WORDS];
+            let mut m4 = [0u64; BLOOM_WORDS];
+            let mut m8 = [0u64; BLOOM_WORDS];
+            let mut m16 = [0u64; BLOOM_WORDS];
+
+            for k in 0..b {
+                let p = p0 + k;
+                let w = load_u64_le(src, p);
+                let w2 = load_u64_le(src, p + 8);
+                let i3 = hash3(w, h3_bits) as u32;
+                let h4 = hash4(w, h4_bits);
+                let h8 = hash8(w, h8_bits);
+                let h16 = hash16(w, w2, h16_bits);
+                q_idx3[k] = i3;
+                q_h4[k] = h4;
+                q_h8[k] = h8;
+                q_h16[k] = h16;
+                bloom_set(&mut m3, i3 as usize);
+                bloom_set(&mut m4, (h4 >> 8) as usize);
+                bloom_set(&mut m8, (h8 >> 8) as usize);
+                bloom_set(&mut m16, (h16 >> 8) as usize);
+            }
+
+            // Phase 1b: branchless, bounds-check-free read burst across all 4 tables for MLP.
+            for k in 0..b {
+                q_v3[k] = h3_tab[(q_idx3[k] as usize) & h3_mask];
+                q_v4[k] = h4_tab[((q_h4[k] >> 8) as usize) & h4_mask];
+                q_r8[k] = h8_tab[((q_h8[k] >> 8) as usize) & h8_mask].0;
+                q_r16[k] = h16_tab[((q_h16[k] >> 8) as usize) & h16_mask].0;
+            }
+
+            // Phase 2: apply the `b` inserts `ins_start..ins_start + b` (which hit L1/L2
+            // from the previous batch's Phase 1b) and forward-patch any colliding queries `k >= j`.
+            if prev_end != p0 {
+                for j in 0..b {
+                    let q = ins_start + j;
+                    let w = load_u64_le(src, q);
+                    let w2 = load_u64_le(src, q + 8);
+                    prev_idx3[j] = hash3(w, h3_bits) as u32;
+                    prev_h4[j] = hash4(w, h4_bits);
+                    prev_h8[j] = hash8(w, h8_bits);
+                    prev_h16[j] = hash16(w, w2, h16_bits);
+                }
+            }
+
+            for j in 0..b {
+                let q = ins_start + j;
+                let i3 = prev_idx3[j];
+                let h4 = prev_h4[j];
+                let h8 = prev_h8[j];
+                let h16 = prev_h16[j];
+
+                let idx3 = (i3 as usize) & h3_mask;
+                h3_tab[idx3] = q as u32;
+                if bloom_test(&m3, idx3) {
+                    for k in j..b {
+                        if q_idx3[k] == i3 {
+                            q_v3[k] = q as u32;
+                        }
+                    }
+                }
+
+                let idx4_u32 = h4 >> 8;
+                let idx4 = (idx4_u32 as usize) & h4_mask;
+                let s4 = slot(h4, q);
+                h4_tab[idx4] = s4;
+                if bloom_test(&m4, idx4) {
+                    for k in j..b {
+                        if (q_h4[k] >> 8) == idx4_u32 {
+                            q_v4[k] = s4;
+                        }
+                    }
+                }
+
+                let idx8_u32 = h8 >> 8;
+                let idx8 = (idx8_u32 as usize) & h8_mask;
+                let s8 = slot(h8, q);
+                push_row(&mut h8_tab[idx8].0, s8);
+                if bloom_test(&m8, idx8) {
+                    for k in j..b {
+                        if (q_h8[k] >> 8) == idx8_u32 {
+                            push_row(&mut q_r8[k], s8);
+                        }
+                    }
+                }
+
+                let idx16_u32 = h16 >> 8;
+                let idx16 = (idx16_u32 as usize) & h16_mask;
+                let s16 = slot(h16, q);
+                push_row(&mut h16_tab[idx16].0, s16);
+                if bloom_test(&m16, idx16) {
+                    for k in j..b {
+                        if (q_h16[k] >> 8) == idx16_u32 {
+                            push_row(&mut q_r16[k], s16);
                         }
                     }
                 }
             }
+            next_ins = ins_start + b;
 
-            if i > force_pos && i < force_pos + force_len {
-                let rest = force_len - (i - force_pos);
-                mid.cands[cnt] = Cand {
-                    first_dis: force_dis | (WHOLE_ONLY << 24),
-                    len: rest,
-                };
-                cnt += usize::from(rest >= min_len(force_dis) && !has_force_dis);
+            if b == TABLE_BATCH {
+                prev_idx3 = q_idx3;
+                prev_h4 = q_h4;
+                prev_h8 = q_h8;
+                prev_h16 = q_h16;
+                prev_end = p0 + b;
+            } else {
+                prev_end = 0;
             }
 
-            if best_len >= SKIP_MIN_LEN && i + best_len > force_pos + force_len {
-                force_pos = i;
-                force_len = best_len;
-                force_dis = best_dis;
-                skip_lo = i + 1 + SKIP_HEAD;
-                skip_hi = i + best_len - SKIP_TAIL;
+            // Phase 3: evaluate match lengths, emit candidates, and update back-extensions.
+            for k in 0..b {
+                let i_usize = i0 + k;
+                let i = i_usize as u32;
+                let p = bs + i_usize;
+                cand_at[i_usize] = cnt as u32;
+                back_len[i_usize] = 0;
+
+                if i >= skip_lo && i < skip_hi {
+                    let rest = force_len - (i - force_pos);
+                    cands[cnt] = Cand {
+                        first_dis: force_dis | (WHOLE_ONLY << 24),
+                        len: rest,
+                    };
+                    cnt += usize::from(rest >= min_len(force_dis));
+                    continue;
+                }
+
+                let max_len = be - p;
+                let head = kernel.load_query(src[p..p + 32].try_into().unwrap());
+                let mut best_len = 0u32;
+                let mut best_dis = 0u32;
+                let mut has_force_dis = false;
+
+                macro_rules! record_slot {
+                    ($l:expr, $d:expr) => {{
+                        let l: u32 = $l;
+                        if l != 0 {
+                            let d: u32 = $d;
+                            let first_len = min_len(d);
+                            let ok = l >= first_len;
+                            cands[cnt] = Cand {
+                                first_dis: d | (first_len << 24),
+                                len: l,
+                            };
+                            cnt += usize::from(ok);
+
+                            if l > best_len || (l == best_len && d < best_dis) {
+                                best_len = l;
+                                best_dis = d;
+                            }
+                            has_force_dis |= d == force_dis;
+
+                            if ok && p >= (d as usize) + 8 {
+                                let x =
+                                    load_u64_le(src, p - 8) ^ load_u64_le(src, p - 8 - d as usize);
+                                let back = (x.leading_zeros() >> 3).min(i).min(BACK_MAX);
+                                for bk in 1..=back {
+                                    let idx = i_usize - bk as usize;
+                                    if back_len[idx] < l + bk {
+                                        back_len[idx] = l + bk;
+                                        back_dis[idx] = d;
+                                    }
+                                }
+                            }
+                        }
+                    }};
+                }
+
+                // Slot 0: 3-byte hash table (untagged full position).
+                let v3 = q_v3[k];
+                let d3 = (p as u32).wrapping_sub(v3);
+                let l3 = Self::slot_len_with(kernel, src, p, d3, true, head, max_len, 3);
+                let l3 = if l3 == 3 && min_len(d3) > 3 { 0 } else { l3 };
+                record_slot!(l3, d3);
+
+                // Slot 1: 4-byte tagged hash table.
+                let v4 = q_v4[k];
+                if (v4 >> 24) == (q_h4[k] & 255) {
+                    let d4 = (p as u32).wrapping_sub(v4) & PMASK;
+                    let l4 = Self::slot_len_with(kernel, src, p, d4, true, head, max_len, 4);
+                    record_slot!(l4, d4);
+                }
+
+                // Slots 2..6: 8-byte tagged 4-way hash table.
+                let tag8 = q_h8[k] & 255;
+                for v in q_r8[k] {
+                    if (v >> 24) == tag8 {
+                        let d = (p as u32).wrapping_sub(v) & PMASK;
+                        let l = Self::slot_len_with(kernel, src, p, d, true, head, max_len, 4);
+                        record_slot!(l, d);
+                    }
+                }
+
+                // Slots 6..8: 16-byte tagged 2-way hash table.
+                let tag16 = q_h16[k] & 255;
+                for v in q_r16[k] {
+                    if (v >> 24) == tag16 {
+                        let d = (p as u32).wrapping_sub(v) & PMASK;
+                        let l = Self::slot_len_with(kernel, src, p, d, true, head, max_len, 4);
+                        record_slot!(l, d);
+                    }
+                }
+
+                if i > force_pos && i < force_pos + force_len {
+                    let rest = force_len - (i - force_pos);
+                    cands[cnt] = Cand {
+                        first_dis: force_dis | (WHOLE_ONLY << 24),
+                        len: rest,
+                    };
+                    cnt += usize::from(rest >= min_len(force_dis) && !has_force_dis);
+                }
+
+                if best_len >= SKIP_MIN_LEN && i + best_len > force_pos + force_len {
+                    force_pos = i;
+                    force_len = best_len;
+                    force_dis = best_dis;
+                    skip_lo = i + 1 + SKIP_HEAD;
+                    skip_hi = i + best_len - SKIP_TAIL;
+                }
+
+                if best_len >= NICE_LEN {
+                    nice_at.push(i);
+                }
             }
 
-            if best_len >= NICE_LEN {
-                mid.nice_at.push(i);
-            }
+            i0 += b;
         }
 
-        let mid = self.scratch.mid.as_deref_mut().unwrap();
-        mid.cand_at[block_len] = cnt as u32;
-        mid.nice_at.push(u32::MAX);
+        self.next_ins = next_ins;
+        cand_at[block_len] = cnt as u32;
+        nice_at.push(u32::MAX);
     }
 
     #[inline(always)]
@@ -685,9 +885,10 @@ impl<'a, K: MidKernel> MidEncoder<'a, K> {
         }
 
         let whole_cmd_price = prices.cmd[MAX_LIT_CMD as usize];
-        let mut dp = DpSlices::from_mem(&mut mid.dp_mem, self.dp_stride);
-        dp.key0[..block_len + DP_SLACK].fill(UNREACHED);
-        dp.key1[..block_len + DP_SLACK].fill(UNREACHED);
+        let dp_len = block_len + DP_SLACK;
+        let mut dp = DpSlices::from_mem(&mut mid.dp_mem, self.dp_stride, dp_len);
+        dp.key0.fill(UNREACHED);
+        dp.key1.fill(UNREACHED);
         dp.key0[0] = 0;
         dp.rep0[0] = initial_rep_dis;
         dp.step0[0] = TK_LIT << STEP_KIND_SHIFT;
@@ -868,7 +1069,7 @@ impl<'a, K: MidKernel> MidEncoder<'a, K> {
 
     fn backward(&mut self, block_len: usize) {
         let mid = self.scratch.mid.as_deref_mut().unwrap();
-        let dp = DpSlices::from_mem(&mut mid.dp_mem, self.dp_stride);
+        let dp = DpSlices::from_mem(&mut mid.dp_mem, self.dp_stride, block_len + 1);
         let tokens = &mut self.scratch.coder.tokens;
         tokens.clear();
 
