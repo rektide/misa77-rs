@@ -19,22 +19,39 @@ pub const LITERAL_SUFFIX_MIN: usize = 32;
 
 const DEC_LITERAL_COPY: usize = 16;
 const VECTOR_WIDTH: usize = 32;
-const GROUP_SEQS: usize = 4;
-const GROUP_CTRL: usize = GROUP_SEQS * 3;
-// `FAST_STEP` guarantees `step <= 38` on the fast path, while `raw_lit = token >> 5`
-// has KnownBits `<= 7`. Sizing `*_MAX_OUT` to `(SEQS - 1) * 38 + 7 + 32` lets LLVM
-// prove every inner slice access (including the final sequence's 32B match write)
-// is in bounds with zero panicking checks.
-const GROUP_MAX_LIT: usize = GROUP_SEQS * 7; // 28
-const GROUP_MAX_OUT: usize = (GROUP_SEQS - 1) * 38 + 7 + VECTOR_WIDTH; // 153
-const GROUP_MIN_SRC: usize = GROUP_CTRL + GROUP_MAX_LIT + DEC_LITERAL_COPY; // 56
+// Inline extended literals (`raw_lit == 7` with single extra byte `ext <= 25`)
+// produce up to `7 + 25 = 32` literals and consume up to `4` control bytes.
+const INLINE_EXT_MAX: usize = VECTOR_WIDTH - 7; // 25
+const INLINE_SEQ_CTRL: usize = 4;
+const INLINE_SEQ_LIT: usize = VECTOR_WIDTH; // 32
+const INLINE_SEQ_OUT: usize = INLINE_SEQ_LIT + MAX_MATCH_LEN; // 64
 
+const GROUP_SEQS: usize = 4;
+const GROUP_CTRL: usize = GROUP_SEQS * INLINE_SEQ_CTRL; // 16
+const GROUP_MAX_LIT: usize = GROUP_SEQS * INLINE_SEQ_LIT; // 128
+const GROUP_LIT_WIN: usize = GROUP_MAX_LIT + VECTOR_WIDTH; // 160
+const GROUP_MAX_OUT: usize = GROUP_SEQS * INLINE_SEQ_OUT; // 256
+const GROUP_MIN_SRC: usize = GROUP_CTRL + GROUP_MAX_LIT + VECTOR_WIDTH; // 176
+
+// Loop A: 8-sequence pure short-literal (`raw_lit < 7`) main loop.
+// `FAST_STEP` guarantees `step <= 38` on the fast path, while `raw_lit = token >> 5`
+// has KnownBits `<= 7`. Sizing `MAIN_MAX_OUT` to `7 * 38 + 7 + 32` lets LLVM prove
+// every inner slice access is in bounds with zero panicking checks.
 const MAIN_SEQS: usize = 8;
 const MAIN_CTRL: usize = MAIN_SEQS * 3; // 24
 const MAIN_MAX_LIT: usize = MAIN_SEQS * 7; // 56
 const MAIN_MAX_OUT: usize = (MAIN_SEQS - 1) * 38 + 7 + VECTOR_WIDTH; // 305
 const MAIN_MIN_SRC: usize = MAIN_CTRL + MAIN_MAX_LIT + DEC_LITERAL_COPY; // 96
 const MAIN_DST_WIN: usize = MAX_DIS + MAIN_MAX_OUT; // 65_873
+
+// Loop B: 8-sequence extended-literal (`lit_len <= 32`) main loop.
+const EXT_SEQS: usize = 8;
+const EXT_CTRL: usize = EXT_SEQS * INLINE_SEQ_CTRL; // 32
+const EXT_MAX_LIT: usize = EXT_SEQS * INLINE_SEQ_LIT; // 256
+const EXT_LIT_WIN: usize = EXT_MAX_LIT + VECTOR_WIDTH; // 288
+const EXT_MAX_OUT: usize = EXT_SEQS * INLINE_SEQ_OUT; // 512
+const EXT_MIN_SRC: usize = EXT_CTRL + EXT_MAX_LIT + VECTOR_WIDTH; // 320
+const EXT_DST_WIN: usize = MAX_DIS + EXT_MAX_OUT; // 66_080
 
 const FAST_STEP_MAX: u8 = 6 + MAX_MATCH_LEN as u8; // 38
 const FAST_STEP_SLOW: u8 = 0xFF;
@@ -62,6 +79,7 @@ static FAST_STEP: [u8; 256] = {
 
 trait CopyKernel: Copy {
     fn copy16(self, src: &[u8; 16], dst: &mut [u8; 16]);
+    fn copy32(self, src: &[u8; 32], dst: &mut [u8; 32]);
     fn copy32_within(self, buf: &mut [u8], src_off: usize, dst_off: usize);
 }
 
@@ -73,6 +91,11 @@ struct ScalarCopy;
 impl CopyKernel for ScalarCopy {
     #[inline(always)]
     fn copy16(self, src: &[u8; 16], dst: &mut [u8; 16]) {
+        *dst = *src;
+    }
+
+    #[inline(always)]
+    fn copy32(self, src: &[u8; 32], dst: &mut [u8; 32]) {
         *dst = *src;
     }
 
@@ -92,6 +115,11 @@ impl<S: fearless_simd::Simd> CopyKernel for SimdCopy<S> {
     #[inline(always)]
     fn copy16(self, src: &[u8; 16], dst: &mut [u8; 16]) {
         crate::simd::copy16(self.0, src, dst);
+    }
+
+    #[inline(always)]
+    fn copy32(self, src: &[u8; 32], dst: &mut [u8; 32]) {
+        crate::simd::copy32(self.0, src, dst);
     }
 
     #[inline(always)]
@@ -221,135 +249,259 @@ fn guarded_step(
     Ok(())
 }
 
-#[cold]
-#[inline(never)]
-fn decode_slow_one(
+#[inline(always)]
+fn copy_literals_with<K: CopyKernel>(
+    src: &[u8],
+    back: usize,
+    dst: &mut [u8],
+    out: usize,
+    lit_len: usize,
+    kernel: K,
+) {
+    if lit_len <= DEC_LITERAL_COPY {
+        kernel.copy16(
+            src[back..back + DEC_LITERAL_COPY].try_into().unwrap(),
+            (&mut dst[out..out + DEC_LITERAL_COPY]).try_into().unwrap(),
+        );
+    } else if lit_len <= VECTOR_WIDTH {
+        kernel.copy32(
+            src[back..back + VECTOR_WIDTH].try_into().unwrap(),
+            (&mut dst[out..out + VECTOR_WIDTH]).try_into().unwrap(),
+        );
+    } else {
+        dst[out..out + lit_len].copy_from_slice(&src[back..back + lit_len]);
+    }
+}
+
+#[inline(always)]
+fn guarded_step_with<K: CopyKernel>(
     src: &[u8],
     dst: &mut [u8],
     front: &mut usize,
     back: &mut usize,
     out: &mut usize,
     loop_limit: usize,
+    kernel: K,
 ) -> Result<(), Error> {
-    guarded_step(src, dst, front, back, out, loop_limit)
+    if *back - *front < 3 {
+        return Err(Error::Corrupt(CorruptKind::CursorOverlap));
+    }
+    let token = src[*front];
+    let raw_lit = (token >> 5) as usize;
+    let rm1 = (token & 0x1F).wrapping_sub(1);
+    if rm1 >= (MAX_MATCH_LEN - MIN_MATCH_LEN + 1) as u8 {
+        return Err(Error::Corrupt(CorruptKind::InvalidMatchLength));
+    }
+    let match_len = rm1 as usize + MIN_MATCH_LEN;
+    let offset = u16::from_le_bytes([src[*front + 1], src[*front + 2]]) as usize;
+    let dist = MIN_DIS + offset;
+    *front += 3;
+
+    let mut lit_len = raw_lit;
+    if raw_lit == 7 {
+        loop {
+            if *front >= *back {
+                return Err(Error::Corrupt(CorruptKind::CursorOverlap));
+            }
+            let ext = src[*front] as usize;
+            *front += 1;
+            lit_len = lit_len
+                .checked_add(ext)
+                .ok_or(Error::Corrupt(CorruptKind::CursorOverlap))?;
+            if ext < 255 {
+                break;
+            }
+        }
+    }
+
+    if lit_len > *back - *front {
+        return Err(Error::Corrupt(CorruptKind::CursorOverlap));
+    }
+
+    let after_lit = out
+        .checked_add(lit_len)
+        .ok_or(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary))?;
+    let after_match = after_lit
+        .checked_add(match_len)
+        .ok_or(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary))?;
+    if after_match > loop_limit {
+        return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+    }
+
+    *back -= lit_len;
+    copy_literals_with(src, *back, dst, *out, lit_len, kernel);
+    *out = after_lit;
+
+    if dist > *out {
+        return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+    }
+    kernel.copy32_within(dst, *out - dist, *out);
+    *out = after_match;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn decode_slow_one_with<K: CopyKernel>(
+    src: &[u8],
+    dst: &mut [u8],
+    front: &mut usize,
+    back: &mut usize,
+    out: &mut usize,
+    loop_limit: usize,
+    kernel: K,
+) -> Result<(), Error> {
+    guarded_step_with(src, dst, front, back, out, loop_limit, kernel)
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ShortOutcome {
+    Done,
+    SwitchToExt,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ExtOutcome {
+    Done,
+    BackToShort,
 }
 
 #[inline(always)]
-fn decode_fast_main_loop_with<K: CopyKernel>(
+fn decode_prefix_group_with<K: CopyKernel>(
     src: &[u8],
     dst: &mut [u8],
-    mut front: usize,
-    mut back: usize,
-    mut out: usize,
+    front: &mut usize,
+    back: &mut usize,
+    out: &mut usize,
     loop_limit: usize,
     kernel: K,
-) -> Result<(usize, usize, usize), Error> {
-    if loop_limit > dst.len() {
-        return Ok((front, back, out));
-    }
+) -> Result<(), Error> {
+    loop {
+        if *out >= MAX_DIS || *front > *back || *back + VECTOR_WIDTH > src.len() {
+            return Ok(());
+        }
+        let hit_slow = {
+            let dst_prefix: &mut [u8; MAX_DIS + GROUP_MAX_OUT] =
+                (&mut dst[..MAX_DIS + GROUP_MAX_OUT]).try_into().unwrap();
+            let mut win_src = &src[*front..*back + VECTOR_WIDTH];
+            let mut f = *front;
+            let mut o = *out;
+            let mut hit = false;
 
-    // Phase 1: grouped prefix (`out < MAX_DIS`), checking `dist <= out` per sequence.
-    // Fixed-size `[u8; MAX_DIS + GROUP_MAX_OUT]` eliminates all inner dst bounds checks.
-    if loop_limit >= MAX_DIS + GROUP_MAX_OUT {
-        loop {
-            if out >= MAX_DIS || front > back || back + DEC_LITERAL_COPY > src.len() {
-                break;
-            }
-            let hit_slow = {
-                let dst_prefix: &mut [u8; MAX_DIS + GROUP_MAX_OUT] =
-                    (&mut dst[..MAX_DIS + GROUP_MAX_OUT]).try_into().unwrap();
-                let mut win_src = &src[front..back + DEC_LITERAL_COPY];
-                let mut f = front;
-                let mut o = out;
-                let mut hit = false;
+            while o < MAX_DIS && win_src.len() >= GROUP_MIN_SRC {
+                let ctrl: &[u8; GROUP_CTRL] = win_src[..GROUP_CTRL].try_into().unwrap();
+                let lit_win: &[u8; GROUP_LIT_WIN] =
+                    win_src[win_src.len() - GROUP_LIT_WIN..].try_into().unwrap();
+                let mut cp = 0usize;
+                let mut lp = GROUP_MAX_LIT;
 
-                while o < MAX_DIS && win_src.len() >= GROUP_MIN_SRC {
-                    let ctrl: &[u8; GROUP_CTRL] = win_src[..GROUP_CTRL].try_into().unwrap();
-                    let mut cur = win_src;
-
-                    macro_rules! prefix_seq {
-                        ($k:expr) => {{
-                            let token = ctrl[3 * $k];
-                            let step = FAST_STEP[token as usize];
-                            if step > FAST_STEP_MAX {
-                                win_src = &cur[3 * $k..];
-                                f += 3 * $k;
-                                hit = true;
-                                break;
-                            }
+                macro_rules! prefix_seq {
+                    () => {{
+                        let token = ctrl[cp];
+                        let dist =
+                            MIN_DIS + u16::from_le_bytes([ctrl[cp + 1], ctrl[cp + 2]]) as usize;
+                        let rm1 = (token & 0x1F).wrapping_sub(1);
+                        if rm1 >= (MAX_MATCH_LEN - MIN_MATCH_LEN + 1) as u8 {
+                            win_src = &win_src[cp..win_src.len() - (GROUP_MAX_LIT - lp)];
+                            f += cp;
+                            hit = true;
+                            break;
+                        }
+                        let match_len = rm1 as usize + MIN_MATCH_LEN;
+                        let lit_len = if token < 0xE0 {
                             let raw_lit = (token >> 5) as usize;
-                            let dist = MIN_DIS
-                                + u16::from_le_bytes([ctrl[3 * $k + 1], ctrl[3 * $k + 2]]) as usize;
-                            cur = &cur[..cur.len() - raw_lit];
+                            cp += 3;
+                            lp -= raw_lit;
                             kernel.copy16(
-                                cur[cur.len() - DEC_LITERAL_COPY..].try_into().unwrap(),
+                                lit_win[lp..lp + DEC_LITERAL_COPY].try_into().unwrap(),
                                 (&mut dst_prefix[o..o + DEC_LITERAL_COPY])
                                     .try_into()
                                     .unwrap(),
                             );
-                            let match_o = o + raw_lit;
-                            if dist > match_o {
-                                return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                            raw_lit
+                        } else {
+                            let ext = ctrl[cp + 3] as usize;
+                            if ext > INLINE_EXT_MAX {
+                                win_src = &win_src[cp..win_src.len() - (GROUP_MAX_LIT - lp)];
+                                f += cp;
+                                hit = true;
+                                break;
                             }
-                            kernel.copy32_within(dst_prefix, match_o - dist, match_o);
-                            o += step as usize;
-                        }};
-                    }
-
-                    prefix_seq!(0);
-                    prefix_seq!(1);
-                    prefix_seq!(2);
-                    prefix_seq!(3);
-
-                    win_src = &cur[GROUP_CTRL..];
-                    f += GROUP_CTRL;
+                            let ll = 7 + ext;
+                            cp += 4;
+                            lp -= ll;
+                            kernel.copy32(
+                                lit_win[lp..lp + VECTOR_WIDTH].try_into().unwrap(),
+                                (&mut dst_prefix[o..o + VECTOR_WIDTH]).try_into().unwrap(),
+                            );
+                            ll
+                        };
+                        let seq_step = lit_len + match_len;
+                        let match_o = o + lit_len;
+                        if dist > match_o {
+                            return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                        }
+                        kernel.copy32_within(dst_prefix, match_o - dist, match_o);
+                        o += seq_step;
+                    }};
                 }
 
-                front = f;
-                back = f + (win_src.len() - DEC_LITERAL_COPY);
-                out = o;
-                hit
-            };
+                prefix_seq!();
+                prefix_seq!();
+                prefix_seq!();
+                prefix_seq!();
 
-            if !hit_slow {
-                break;
+                win_src = &win_src[cp..win_src.len() - (GROUP_MAX_LIT - lp)];
+                f += cp;
             }
-            decode_slow_one(src, dst, &mut front, &mut back, &mut out, loop_limit)?;
+
+            *front = f;
+            *back = f + (win_src.len() - VECTOR_WIDTH);
+            *out = o;
+            hit
+        };
+
+        if !hit_slow {
+            return Ok(());
         }
+        decode_slow_one_with(src, dst, front, back, out, loop_limit, kernel)?;
     }
+}
 
-    // Bridge any small gap between `prefix_lim` and `MAX_DIS` before entering the unchecked main loop.
-    let prefix_end = MAX_DIS.min(loop_limit);
-    while front < back && out < prefix_end {
-        guarded_step(src, dst, &mut front, &mut back, &mut out, loop_limit)?;
-    }
-
-    // Phase 2: 8-sequence grouped main loop (`out >= MAX_DIS`), zero distance checks and zero inner bounds checks.
-    if out < MAX_DIS || loop_limit < MAIN_DST_WIN {
-        return Ok((front, back, out));
-    }
-
+#[inline(always)]
+fn decode_main_short_with<K: CopyKernel>(
+    src: &[u8],
+    dst: &mut [u8],
+    front: &mut usize,
+    back: &mut usize,
+    out: &mut usize,
+    loop_limit: usize,
+    kernel: K,
+) -> Result<ShortOutcome, Error> {
+    let can_ext = loop_limit >= EXT_DST_WIN;
+    let mut had_recent_ext = false;
     loop {
-        if front > back || back + DEC_LITERAL_COPY > src.len() {
-            break;
+        if *front > *back || *back + DEC_LITERAL_COPY > src.len() {
+            return Ok(ShortOutcome::Done);
         }
-        let hit_slow = {
+        let prev_front = *front;
+        let hit = {
             let dst_inner = &mut dst[..loop_limit];
             let Some(out_base_lim) = dst_inner.len().checked_sub(MAIN_DST_WIN) else {
-                break;
+                return Ok(ShortOutcome::Done);
             };
-            let mut win_src = &src[front..back + DEC_LITERAL_COPY];
-            let mut f = front;
-            let mut out_base = out - MAX_DIS;
+            let mut win_src = &src[*front..*back + DEC_LITERAL_COPY];
+            let mut f = *front;
+            let mut out_base = *out - MAX_DIS;
             let mut hit = false;
 
             while out_base <= out_base_lim && win_src.len() >= MAIN_MIN_SRC {
                 let ctrl: &[u8; MAIN_CTRL] = win_src[..MAIN_CTRL].try_into().unwrap();
                 let mut cur = win_src;
-                let dst_win: &mut [u8; MAIN_DST_WIN] = (&mut dst_inner
-                    [out_base..out_base + MAIN_DST_WIN])
-                    .try_into()
-                    .unwrap();
+                let dst_win: &mut [u8; MAIN_DST_WIN] =
+                    (&mut dst_inner[out_base..out_base + MAIN_DST_WIN])
+                        .try_into()
+                        .unwrap();
 
                 let mut op = MAX_DIS;
 
@@ -394,49 +546,317 @@ fn decode_fast_main_loop_with<K: CopyKernel>(
                 out_base += op - MAX_DIS;
             }
 
-            front = f;
-            back = f + (win_src.len() - DEC_LITERAL_COPY);
-            out = out_base + MAX_DIS;
+            *front = f;
+            *back = f + (win_src.len() - DEC_LITERAL_COPY);
+            *out = out_base + MAX_DIS;
             hit
         };
 
-        if !hit_slow {
-            break;
+        if !hit {
+            return Ok(ShortOutcome::Done);
         }
-        decode_slow_one(src, dst, &mut front, &mut back, &mut out, loop_limit)?;
-    }
 
-    Ok((front, back, out))
+        // If extended literals (`lit_len <= 32`) are arriving densely (fewer than 2
+        // full 8-seq groups since the previous non-short token), hand off to the
+        // inline-ext-lit main loop. Isolated ext-lits (dickens/xml) and long
+        // incompressible runs (mixed1m) stay in this kernel with zero re-dispatch.
+        let short_span = *front - prev_front;
+        if can_ext
+            && had_recent_ext
+            && short_span < 2 * MAIN_CTRL
+            && *back - *front >= 4
+            && src[*front].wrapping_sub(0xE1) < (MAX_MATCH_LEN - MIN_MATCH_LEN + 1) as u8
+            && (src[*front + 3] as usize) <= INLINE_EXT_MAX
+            && loop_limit.saturating_sub(*out) >= EXT_MAX_OUT
+            && *back - *front >= EXT_CTRL + EXT_MAX_LIT
+        {
+            return Ok(ShortOutcome::SwitchToExt);
+        }
+
+        decode_slow_one_with(src, dst, front, back, out, loop_limit, kernel)?;
+        had_recent_ext = true;
+    }
+}
+
+#[inline(always)]
+fn decode_main_ext_with<K: CopyKernel>(
+    src: &[u8],
+    dst: &mut [u8],
+    front: &mut usize,
+    back: &mut usize,
+    out: &mut usize,
+    loop_limit: usize,
+    kernel: K,
+) -> Result<ExtOutcome, Error> {
+    loop {
+        if *front > *back || *back + VECTOR_WIDTH > src.len() {
+            return Ok(ExtOutcome::Done);
+        }
+        let hit_slow = {
+            let dst_inner = &mut dst[..loop_limit];
+            let Some(out_base_lim) = dst_inner.len().checked_sub(EXT_DST_WIN) else {
+                return Ok(ExtOutcome::Done);
+            };
+            let mut win_src = &src[*front..*back + VECTOR_WIDTH];
+            let mut f = *front;
+            let mut out_base = *out - MAX_DIS;
+            let mut hit_slow = false;
+            let mut back_to_short = false;
+
+            while out_base <= out_base_lim && win_src.len() >= EXT_MIN_SRC {
+                let ctrl: &[u8; EXT_CTRL] = win_src[..EXT_CTRL].try_into().unwrap();
+                let lit_win: &[u8; EXT_LIT_WIN] =
+                    win_src[win_src.len() - EXT_LIT_WIN..].try_into().unwrap();
+                let dst_win: &mut [u8; EXT_DST_WIN] =
+                    (&mut dst_inner[out_base..out_base + EXT_DST_WIN])
+                        .try_into()
+                        .unwrap();
+
+                let mut cp = 0usize;
+                let mut lp = EXT_MAX_LIT;
+                let mut op = MAX_DIS;
+
+                macro_rules! ext_seq {
+                    () => {{
+                        let token = ctrl[cp];
+                        let dist =
+                            MIN_DIS + u16::from_le_bytes([ctrl[cp + 1], ctrl[cp + 2]]) as usize;
+                        let rm1 = (token & 0x1F).wrapping_sub(1);
+                        if rm1 >= (MAX_MATCH_LEN - MIN_MATCH_LEN + 1) as u8 {
+                            win_src = &win_src[cp..win_src.len() - (EXT_MAX_LIT - lp)];
+                            f += cp;
+                            out_base += op - MAX_DIS;
+                            hit_slow = true;
+                            break;
+                        }
+                        let match_len = rm1 as usize + MIN_MATCH_LEN;
+                        let lit_len = if token < 0xE0 {
+                            let raw_lit = (token >> 5) as usize;
+                            cp += 3;
+                            lp -= raw_lit;
+                            kernel.copy16(
+                                lit_win[lp..lp + DEC_LITERAL_COPY].try_into().unwrap(),
+                                (&mut dst_win[op..op + DEC_LITERAL_COPY])
+                                    .try_into()
+                                    .unwrap(),
+                            );
+                            raw_lit
+                        } else {
+                            let ext = ctrl[cp + 3] as usize;
+                            if ext > INLINE_EXT_MAX {
+                                win_src = &win_src[cp..win_src.len() - (EXT_MAX_LIT - lp)];
+                                f += cp;
+                                out_base += op - MAX_DIS;
+                                hit_slow = true;
+                                break;
+                            }
+                            let ll = 7 + ext;
+                            cp += 4;
+                            lp -= ll;
+                            kernel.copy32(
+                                lit_win[lp..lp + VECTOR_WIDTH].try_into().unwrap(),
+                                (&mut dst_win[op..op + VECTOR_WIDTH]).try_into().unwrap(),
+                            );
+                            ll
+                        };
+                        let seq_step = lit_len + match_len;
+                        let match_op = op + lit_len;
+                        kernel.copy32_within(dst_win, match_op - dist, match_op);
+                        op += seq_step;
+                    }};
+                }
+
+                ext_seq!();
+                ext_seq!();
+                ext_seq!();
+                ext_seq!();
+                ext_seq!();
+                ext_seq!();
+                ext_seq!();
+                ext_seq!();
+
+                win_src = &win_src[cp..win_src.len() - (EXT_MAX_LIT - lp)];
+                f += cp;
+                out_base += op - MAX_DIS;
+
+                // If all 8 sequences in the group were short literals, return to Loop A.
+                if cp == EXT_SEQS * 3 {
+                    back_to_short = true;
+                    break;
+                }
+            }
+
+            *front = f;
+            *back = f + (win_src.len() - VECTOR_WIDTH);
+            *out = out_base + MAX_DIS;
+            if back_to_short {
+                return Ok(ExtOutcome::BackToShort);
+            }
+            hit_slow
+        };
+
+        if !hit_slow {
+            return Ok(ExtOutcome::Done);
+        }
+        decode_slow_one_with(src, dst, front, back, out, loop_limit, kernel)?;
+    }
+}
+
+#[cfg(feature = "simd")]
+type DispatchToken = fearless_simd::Level;
+#[cfg(not(feature = "simd"))]
+type DispatchToken = ();
+
+#[inline(never)]
+fn dispatch_prefix_group(
+    token: DispatchToken,
+    src: &[u8],
+    dst: &mut [u8],
+    front: &mut usize,
+    back: &mut usize,
+    out: &mut usize,
+    loop_limit: usize,
+) -> Result<(), Error> {
+    #[cfg(feature = "simd")]
+    {
+        fearless_simd::dispatch!(token, simd => {
+            decode_prefix_group_with(src, dst, front, back, out, loop_limit, SimdCopy(simd))
+        })
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        let _ = token;
+        decode_prefix_group_with(src, dst, front, back, out, loop_limit, ScalarCopy)
+    }
+}
+
+#[inline(never)]
+fn dispatch_main_short(
+    token: DispatchToken,
+    src: &[u8],
+    dst: &mut [u8],
+    front: &mut usize,
+    back: &mut usize,
+    out: &mut usize,
+    loop_limit: usize,
+) -> Result<ShortOutcome, Error> {
+    #[cfg(feature = "simd")]
+    {
+        fearless_simd::dispatch!(token, simd => {
+            decode_main_short_with(src, dst, front, back, out, loop_limit, SimdCopy(simd))
+        })
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        let _ = token;
+        decode_main_short_with(src, dst, front, back, out, loop_limit, ScalarCopy)
+    }
+}
+
+#[inline(never)]
+fn dispatch_main_ext(
+    token: DispatchToken,
+    src: &[u8],
+    dst: &mut [u8],
+    front: &mut usize,
+    back: &mut usize,
+    out: &mut usize,
+    loop_limit: usize,
+) -> Result<ExtOutcome, Error> {
+    #[cfg(feature = "simd")]
+    {
+        fearless_simd::dispatch!(token, simd => {
+            decode_main_ext_with(src, dst, front, back, out, loop_limit, SimdCopy(simd))
+        })
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        let _ = token;
+        decode_main_ext_with(src, dst, front, back, out, loop_limit, ScalarCopy)
+    }
 }
 
 #[inline(never)]
 fn decode_fast_main_loop(
     src: &[u8],
     dst: &mut [u8],
-    front: usize,
-    back: usize,
-    out: usize,
+    mut front: usize,
+    mut back: usize,
+    mut out: usize,
     loop_limit: usize,
 ) -> Result<(usize, usize, usize), Error> {
+    if loop_limit > dst.len() {
+        return Ok((front, back, out));
+    }
+
     #[cfg(feature = "simd")]
-    {
-        let level = fearless_simd::Level::new();
-        fearless_simd::dispatch!(level, simd => {
-            decode_fast_main_loop_with(src, dst, front, back, out, loop_limit, SimdCopy(simd))
-        })
-    }
+    let token: DispatchToken = fearless_simd::Level::new();
     #[cfg(not(feature = "simd"))]
-    {
-        decode_fast_main_loop_with(src, dst, front, back, out, loop_limit, ScalarCopy)
+    let token: DispatchToken = ();
+
+    // Phase 1: grouped prefix (`out < MAX_DIS`), checking `dist <= out` per sequence.
+    if loop_limit >= MAX_DIS + GROUP_MAX_OUT {
+        dispatch_prefix_group(
+            token,
+            src,
+            dst,
+            &mut front,
+            &mut back,
+            &mut out,
+            loop_limit,
+        )?;
     }
+
+    // Bridge any small gap between `prefix_lim` and `MAX_DIS` before entering the unchecked main loop.
+    let prefix_end = MAX_DIS.min(loop_limit);
+    while front < back && out < prefix_end {
+        guarded_step(src, dst, &mut front, &mut back, &mut out, loop_limit)?;
+    }
+
+    // Phase 2: adaptive dual main loop (`out >= MAX_DIS`), zero distance checks and
+    // zero inner bounds checks. Each hot loop lives in its own `#[inline(never)]`
+    // vectorized kernel so LLVM optimizes register allocation and store elimination independently.
+    if out < MAX_DIS || loop_limit < MAIN_DST_WIN {
+        return Ok((front, back, out));
+    }
+
+    loop {
+        match dispatch_main_short(
+            token,
+            src,
+            dst,
+            &mut front,
+            &mut back,
+            &mut out,
+            loop_limit,
+        )? {
+            ShortOutcome::Done => break,
+            ShortOutcome::SwitchToExt => {}
+        }
+
+        match dispatch_main_ext(
+            token,
+            src,
+            dst,
+            &mut front,
+            &mut back,
+            &mut out,
+            loop_limit,
+        )? {
+            ExtOutcome::Done => break,
+            ExtOutcome::BackToShort => {}
+        }
+    }
+
+    Ok((front, back, out))
 }
 /// Safe fixed-width fast decoder for Light streams (`#![forbid(unsafe_code)]`).
 ///
-/// Uses a 4-sequence grouped prefix (`out < MAX_DIS = 65_568`), an 8-sequence
-/// grouped fixed-width `[u8; 16]` literal / `[u8; 32]` match hot loop (runtime
-/// AVX2/SIMD-dispatched when `feature = "simd"` is enabled) with zero inner
-/// slice bounds checks, and a guarded tail, while preserving exact validation
-/// equivalence with [`decode_scalar`].
+/// Uses a 4-sequence grouped prefix (`out < MAX_DIS = 65_568`), an adaptive dual
+/// 8-sequence main loop (a fixed-offset short-literal `[u8; 16]` loop paired with
+/// an inline extended-literal `lit_len <= 32` `[u8; 32]` loop, runtime AVX2/SIMD-dispatched
+/// when `feature = "simd"` is enabled) with zero inner slice bounds checks, and a
+/// guarded tail, while preserving exact validation equivalence with [`decode_scalar`].
 pub fn decode_fast(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
     crate::zone!("light.decode");
     let hdr = Header::parse(src)?;
@@ -1203,6 +1623,163 @@ mod tests {
                 m[slot] = (m[slot] & 0xE0) | bad_low5;
                 assert_fast_matches_scalar(&m, total_n);
             }
+        }
+    }
+
+    #[test]
+    fn fast_dense_extended_literals_and_corruptions_match_scalar() {
+        let mut seed = 0xCAFE_BABEu32;
+        let mut next_byte = || -> u8 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+
+        let mut seq_lits: Vec<Vec<u8>> = Vec::new();
+        let mut seq_meta: Vec<(usize, usize)> = Vec::new();
+        let mut out_len = 0usize;
+
+        let mut push_seq = |seq_lits: &mut Vec<Vec<u8>>,
+                            seq_meta: &mut Vec<(usize, usize)>,
+                            out_len: &mut usize,
+                            ll: usize,
+                            dist_hint: usize,
+                            mlen: usize| {
+            let lits: Vec<u8> = (0..ll).map(|_| next_byte()).collect();
+            let avail = *out_len + ll;
+            let dist = dist_hint.clamp(MIN_DIS, avail.min(MAX_DIS));
+            *out_len = avail + mlen;
+            seq_lits.push(lits);
+            seq_meta.push((dist, mlen));
+        };
+
+        // Initial seed past MIN_DIS.
+        push_seq(&mut seq_lits, &mut seq_meta, &mut out_len, 64, MIN_DIS, 16);
+
+        // 1. Dense extended literals inside the prefix (`out < MAX_DIS`) across all boundary lengths.
+        let boundary_lens = [7usize, 15, 16, 17, 31, 32, 33, 261, 262, 517];
+        let mut idx = 0usize;
+        while out_len < MAX_DIS + 2_048 {
+            let ll = if idx % 3 == 0 {
+                boundary_lens[(idx / 3) % boundary_lens.len()]
+            } else if idx % 2 == 0 {
+                7 + (idx % 26) // inline ext-lit 7..=32
+            } else {
+                idx % 7
+            };
+            let dist = MIN_DIS + (idx * 97) % 8192;
+            let mlen = MIN_MATCH_LEN + (idx % (MAX_MATCH_LEN - MIN_MATCH_LEN + 1));
+            push_seq(&mut seq_lits, &mut seq_meta, &mut out_len, ll, dist, mlen);
+            idx += 1;
+        }
+
+        // 2. Main loop (`out >= MAX_DIS`): alternating short / ext-lit runs (like Silesia `sao`)
+        // to trigger short -> ext mode switch, followed by consecutive ext-lits across every
+        // boundary length (7, 15, 16, 17, 31, 32, 33, 261, 262, 517), followed by >= 24 pure
+        // short sequences to trigger ext -> short return, then dense ext-lits again.
+        let ext_start_seq = seq_lits.len();
+        for i in 0..80 {
+            let ll = if i % 2 == 0 {
+                i % 7
+            } else {
+                7 + (i % 26)
+            };
+            let dist = if i % 7 == 0 { MAX_DIS } else { MIN_DIS + (i * 53) % 4096 };
+            let mlen = MIN_MATCH_LEN + (i % (MAX_MATCH_LEN - MIN_MATCH_LEN + 1));
+            push_seq(&mut seq_lits, &mut seq_meta, &mut out_len, ll, dist, mlen);
+        }
+
+        // Consecutive extended-literal-only sequences covering every exact boundary length.
+        let consec_ext_start_seq = seq_lits.len();
+        for (i, &ll) in boundary_lens.iter().chain(boundary_lens.iter()).enumerate() {
+            let dist = if i % 3 == 0 { MIN_DIS } else { MAX_DIS };
+            let mlen = MIN_MATCH_LEN + (i % (MAX_MATCH_LEN - MIN_MATCH_LEN + 1));
+            push_seq(&mut seq_lits, &mut seq_meta, &mut out_len, ll, dist, mlen);
+        }
+
+        // Pure short-literal run (24 sequences -> returns from ext loop back to short loop).
+        for i in 0..24 {
+            push_seq(
+                &mut seq_lits,
+                &mut seq_meta,
+                &mut out_len,
+                i % 7,
+                MIN_DIS + i * 19,
+                MIN_MATCH_LEN + (i % 29),
+            );
+        }
+
+        // Second dense ext-lit burst to verify short -> ext re-entry and clean tail exit.
+        for i in 0..48 {
+            let ll = if i % 5 == 0 {
+                boundary_lens[i % boundary_lens.len()]
+            } else {
+                7 + (i % 26)
+            };
+            push_seq(
+                &mut seq_lits,
+                &mut seq_meta,
+                &mut out_len,
+                ll,
+                MIN_DIS + (i * 131) % 32_768,
+                MIN_MATCH_LEN + (i % 29),
+            );
+        }
+
+        let suffix: Vec<u8> = (0..32).map(|_| next_byte()).collect();
+        let total_n = out_len + suffix.len();
+        let seqs: Vec<(&[u8], usize, usize)> = seq_lits
+            .iter()
+            .zip(seq_meta.iter())
+            .map(|(l, &(d, m))| (l.as_slice(), d, m))
+            .collect();
+        let stream = build_light_stream(total_n, &seqs, &suffix);
+
+        // Valid decode must match scalar byte-for-byte with exact dst sizing.
+        assert_fast_matches_scalar(&stream, total_n);
+
+        // Compute control byte offset of each sequence so we can corrupt exact ext-lit tokens
+        // across all 8 slots of the ext loop and verify exact error parity with decode_scalar.
+        let mut ctrl_offsets = Vec::with_capacity(seqs.len());
+        let mut pos = 16usize;
+        for &(lits, _, _) in &seqs {
+            ctrl_offsets.push(pos);
+            pos += 3;
+            if lits.len() >= 7 {
+                let mut rem = lits.len() - 7;
+                while rem >= 255 {
+                    pos += 1;
+                    rem -= 255;
+                }
+                pos += 1;
+            }
+        }
+
+        // Corrupt invalid match lengths (0, 30, 31) on both short and ext tokens inside
+        // the dense ext-lit main region (covering all 8 slots of `decode_main_ext_with`).
+        for &slot in &ctrl_offsets[ext_start_seq..ext_start_seq + 20] {
+            for bad_low5 in [0u8, 30, 31] {
+                let mut m = stream.clone();
+                m[slot] = (m[slot] & 0xE0) | bad_low5;
+                assert_fast_matches_scalar(&m, total_n);
+            }
+        }
+
+        // Corrupt extended literal length bytes (0 -> 255, 25 -> 26, 26 -> 255) to test
+        // inline->slow boundary transitions, cursor overlap, and past-suffix checks.
+        for &slot in &ctrl_offsets[consec_ext_start_seq..consec_ext_start_seq + 12] {
+            for bad_ext in [25u8, 26, 254, 255] {
+                let mut m = stream.clone();
+                m[slot + 3] = bad_ext;
+                assert_fast_matches_scalar(&m, total_n);
+            }
+        }
+
+        // Corrupt prefix ext-lit distance out of bounds.
+        for &slot in &ctrl_offsets[4..14] {
+            let mut m = stream.clone();
+            m[slot + 1] = 0xFF;
+            m[slot + 2] = 0xFF;
+            assert_fast_matches_scalar(&m, total_n);
         }
     }
 }
