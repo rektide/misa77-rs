@@ -67,12 +67,72 @@ fn make_key(v: u64, row_bits: u32) -> HashKey {
     const HASH_MUL: u64 = 0x9E37_79B1_9E37_79B1;
     let p = v.wrapping_mul(HASH_MUL);
     let lo = p as u32;
-    let tag4 = (lo >> (28 - row_bits)) & 0xF;
-    let tag5 = ((p >> 36) as u32) & 0xF;
+    let tag4_shifted = (lo >> (20 - row_bits)) & 0xF00;
+    let tag5_shifted = ((p >> 32) as u32) & 0xF0;
     let tag7 = ((p >> 52) as u32) & 0xF;
     HashKey {
         bucket: lo >> (32 - row_bits),
-        tags: (tag4 << 8) | (tag5 << 4) | tag7,
+        tags: tag4_shifted | tag5_shifted | tag7,
+    }
+}
+
+trait RowTable {
+    fn row_bits(&self) -> u32;
+    fn insert(&mut self, bucket: u32, entry: u32);
+    fn slots(&self, bucket: u32) -> &[u32; ROW_WID];
+}
+
+struct FixedRowTable<'a, const ROW_BITS: u32, const N: usize> {
+    rows: &'a mut [Row; N],
+    idx: &'a mut [u8; N],
+}
+
+impl<const ROW_BITS: u32, const N: usize> RowTable for FixedRowTable<'_, ROW_BITS, N> {
+    #[inline(always)]
+    fn row_bits(&self) -> u32 {
+        ROW_BITS
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, bucket: u32, entry: u32) {
+        let b = (bucket as usize) & (N - 1);
+        let raw_slot = self.idx[b];
+        let slot = (raw_slot as usize) & (ROW_WID - 1);
+        self.rows[b].slot[slot] = entry;
+        self.idx[b] = raw_slot.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    fn slots(&self, bucket: u32) -> &[u32; ROW_WID] {
+        &self.rows[(bucket as usize) & (N - 1)].slot
+    }
+}
+
+struct DynRowTable<'a> {
+    rows: &'a mut [Row],
+    idx: &'a mut [u8],
+    row_bits: u32,
+    bucket_mask: usize,
+}
+
+impl RowTable for DynRowTable<'_> {
+    #[inline(always)]
+    fn row_bits(&self) -> u32 {
+        self.row_bits
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, bucket: u32, entry: u32) {
+        let b = (bucket as usize) & self.bucket_mask;
+        let raw_slot = self.idx[b];
+        let slot = (raw_slot as usize) & (ROW_WID - 1);
+        self.rows[b].slot[slot] = entry;
+        self.idx[b] = raw_slot.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    fn slots(&self, bucket: u32) -> &[u32; ROW_WID] {
+        &self.rows[(bucket as usize) & self.bucket_mask].slot
     }
 }
 
@@ -146,11 +206,43 @@ impl<S: fearless_simd::Simd> LooseKernel for SimdKernel<S> {
     }
 }
 
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+struct Avx2Kernel(fearless_simd::Avx2);
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+impl LooseKernel for Avx2Kernel {
+    type Query = fearless_simd::u8x32<fearless_simd::Avx2>;
+
+    #[inline(always)]
+    fn load_query(&self, query: &[u8; 32]) -> Self::Query {
+        use fearless_simd::SimdBase;
+        fearless_simd::u8x32::from_slice(self.0, query)
+    }
+
+    #[inline(always)]
+    fn row_mask(&self, row: &[u32; ROW_WID], key: u32, keep: u32) -> u16 {
+        crate::simd::row_mask_avx2(self.0, row, key, keep)
+    }
+
+    #[inline(always)]
+    fn lcp32(&self, query: Self::Query, cand: &[u8; 32]) -> usize {
+        crate::simd::lcp32_loaded(self.0, query, cand)
+    }
+}
+
 /// Encode `src` into `dst` at Level 3 (`light_loose`), reusing `scratch`.
 pub fn encode_l3(src: &[u8], dst: &mut [u8], scratch: &mut EncodeScratch) -> Result<usize, Error> {
     #[cfg(feature = "simd")]
     {
         let level = fearless_simd::Level::new();
+        #[cfg(target_arch = "x86_64")]
+        if let Some(avx2) = level.as_avx2() {
+            use fearless_simd::Simd;
+            return avx2.vectorize(
+                #[inline(always)]
+                || encode_l3_with(src, dst, scratch, Avx2Kernel(avx2)),
+            );
+        }
         fearless_simd::dispatch!(level, simd => {
             encode_l3_with(src, dst, scratch, SimdKernel(simd))
         })
@@ -186,7 +278,7 @@ pub(crate) fn encode_l3_with<K: LooseKernel>(
         return write_small(src, dst);
     }
 
-    let mut writer = LightWriter::new(dst, src_len)?;
+    let writer = LightWriter::new(dst, src_len)?;
     let match_end_limit = src_len - LITERAL_SUFFIX_MIN;
 
     let mut row_bits = MIN_ROW_BITS;
@@ -196,9 +288,46 @@ pub(crate) fn encode_l3_with<K: LooseKernel>(
         row_bits += 1;
     }
     let (hashtab, hashtab_idx) = scratch.prepare_l3(row_bits);
-    let bucket_mask = hashtab.len() - 1;
     debug_assert_eq!(hashtab.len(), hashtab_idx.len());
     debug_assert!(hashtab.len().is_power_of_two());
+
+    const MAX_ROWS: usize = 1 << MAX_ROW_BITS;
+    if row_bits == MAX_ROW_BITS {
+        let rows: &mut [Row; MAX_ROWS] = hashtab.try_into().unwrap();
+        let idx: &mut [u8; MAX_ROWS] = hashtab_idx.try_into().unwrap();
+        encode_l3_loop(
+            src,
+            match_end_limit,
+            writer,
+            FixedRowTable::<MAX_ROW_BITS, MAX_ROWS> { rows, idx },
+            kernel,
+        )
+    } else {
+        let bucket_mask = hashtab.len() - 1;
+        encode_l3_loop(
+            src,
+            match_end_limit,
+            writer,
+            DynRowTable {
+                rows: hashtab,
+                idx: hashtab_idx,
+                row_bits,
+                bucket_mask,
+            },
+            kernel,
+        )
+    }
+}
+
+#[inline(always)]
+fn encode_l3_loop<K: LooseKernel, T: RowTable>(
+    src: &[u8],
+    match_end_limit: usize,
+    mut writer: LightWriter<'_>,
+    mut table: T,
+    kernel: K,
+) -> Result<usize, Error> {
+    let row_bits = table.row_bits();
 
     let mut lit = 0usize;
     let mut pos = 0usize;
@@ -216,13 +345,12 @@ pub(crate) fn encode_l3_with<K: LooseKernel>(
         crate::zone!("light.encode.parse");
         while pos + MAX_MATCH_LEN <= match_end_limit {
             while pos >= hpos + HASHTAB_LAG + BATCH {
+                let win: &[u8; BATCH + 7] = src[hpos..hpos + BATCH + 7].try_into().unwrap();
                 for i in 0..BATCH {
                     let p = hpos + i;
-                    let k = make_key(load_u64_le(src, p), row_bits);
-                    let bucket = (k.bucket as usize) & bucket_mask;
-                    let slot = (hashtab_idx[bucket] as usize) & (ROW_WID - 1);
-                    hashtab[bucket].slot[slot] = ((p as u32) << POS_SHIFT) | k.tags;
-                    hashtab_idx[bucket] = ((slot + 1) & (ROW_WID - 1)) as u8;
+                    let v = u64::from_le_bytes(win[i..i + 8].try_into().unwrap());
+                    let k = make_key(v, row_bits);
+                    table.insert(k.bucket, ((p as u32) << POS_SHIFT) | k.tags);
                 }
                 hpos += BATCH;
             }
@@ -233,11 +361,12 @@ pub(crate) fn encode_l3_with<K: LooseKernel>(
             if pos > HASHTAB_LAG {
                 let mut rep_hit = false;
                 if rep_dis != 0 {
+                    let rpos = pos.saturating_sub(rep_dis);
                     let query: &[u8; 32] = src[pos..pos + 32].try_into().unwrap();
-                    let prev: &[u8; 32] = src[pos - rep_dis..pos - rep_dis + 32].try_into().unwrap();
+                    let prev: &[u8; 32] = src[rpos..rpos + 32].try_into().unwrap();
                     let qv = kernel.load_query(query);
                     if kernel.lcp32(qv, prev) == MAX_MATCH_LEN {
-                        lst = pos - rep_dis;
+                        lst = rpos;
                         match_len = MAX_MATCH_LEN;
                         rep_hit = true;
                     }
@@ -245,7 +374,7 @@ pub(crate) fn encode_l3_with<K: LooseKernel>(
 
                 if !rep_hit {
                     let k = make_key(load_u64_le(src, pos), row_bits);
-                    let slots = &hashtab[k.bucket as usize].slot;
+                    let slots = table.slots(k.bucket);
                     let base = ((pos - HASHTAB_LAG - 1) as u32) << POS_SHIFT;
 
                     let mask4 = kernel.row_mask(slots, base | k.tags | 0xFF, KEEP4);
@@ -347,7 +476,7 @@ pub(crate) fn encode_l3_with<K: LooseKernel>(
                 regime = regime.clamp(0, REGIME_CAP);
 
                 let dis = pos - lst;
-                writer.emit_sequence(&src[lit..pos], dis, match_len)?;
+                writer.emit_sequence_from(src, lit, pos, dis, match_len)?;
 
                 rep_dis = if match_len == MAX_MATCH_LEN && dis >= REP_MIN_DIS {
                     dis
@@ -389,7 +518,7 @@ fn compare_candidates<K: LooseKernel>(
         tries -= 1;
 
         let d = ((pos - HASHTAB_LAG - 1) as u32).wrapping_sub(slots[slot] >> POS_SHIFT) as u16;
-        let ilst = pos - MAX_MATCH_LEN - 1 - usize::from(d);
+        let ilst = (pos - MAX_MATCH_LEN - 1).saturating_sub(usize::from(d));
         let cand: &[u8; 32] = src[ilst..ilst + 32].try_into().unwrap();
         let imatch_len = kernel.lcp32(query, cand);
         if imatch_len > *match_len {

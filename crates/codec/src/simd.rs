@@ -70,6 +70,34 @@ pub fn row_mask<S: Simd>(simd: S, row: &[u32; ROW_WID], key: u32, keep: u32) -> 
     lo | (hi << 8)
 }
 
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// AVX2 Level-3 16-slot row filter predicate using `vmovmskps` (`_mm256_movemask_ps`)
+    /// directly on 32-bit equality masks instead of narrowing packs.
+    pub fn row_mask_avx2(simd: Avx2, row: &[u32; ROW_WID], key: u32, keep: u32) -> u16 {
+        use core::arch::x86_64::{
+            __m256i, _mm256_and_si256, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_movemask_ps,
+            _mm256_set1_epi32, _mm256_setzero_si256, _mm256_sub_epi32,
+        };
+        let key_v = _mm256_set1_epi32(key as i32);
+        let keep_v = _mm256_set1_epi32(keep as i32);
+        let zero_v = _mm256_setzero_si256();
+        let r_lo: __m256i = u32x8::from_slice(simd, &row[..8]).into();
+        let r_hi: __m256i = u32x8::from_slice(simd, &row[8..]).into();
+        let eq_lo = _mm256_cmpeq_epi32(
+            _mm256_and_si256(_mm256_sub_epi32(key_v, r_lo), keep_v),
+            zero_v,
+        );
+        let eq_hi = _mm256_cmpeq_epi32(
+            _mm256_and_si256(_mm256_sub_epi32(key_v, r_hi), keep_v),
+            zero_v,
+        );
+        let lo = _mm256_movemask_ps(_mm256_castsi256_ps(eq_lo)) as u16;
+        let hi = _mm256_movemask_ps(_mm256_castsi256_ps(eq_hi)) as u16;
+        lo | (hi << 8)
+    }
+);
+
 /// Vectorized 32-byte longest common prefix (`0..=32`) via `u8x32` compare + bitmask.
 ///
 /// Must remain identical to scalar `u64` XOR + `trailing_zeros` on all inputs.
