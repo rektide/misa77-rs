@@ -43,24 +43,89 @@ fn probe_bucket<K: LcpKernel>(
     pos: usize,
     bucket: &[u16; HASHTAB_WID],
 ) -> (usize, usize) {
+    const WIN_SPAN: usize = u16::MAX as usize;
+    const WIN_LEN: usize = WIN_SPAN + MAX_MATCH_LEN;
+
     let query_arr: &[u8; 32] = src[pos..pos + 32].try_into().unwrap();
     let query = kernel.load_query(query_arr);
-    let mut best_lst = 0usize;
-    let mut best_len = 0usize;
-    let pos_base = (pos as u16).wrapping_sub((HASHTAB_LAG + 1) as u16);
+    let pos_sub = pos - MAX_MATCH_LEN - 1;
+    let (chunks, _) = bucket.as_chunks::<4>();
 
-    for &slot in bucket {
-        let d = pos_base.wrapping_sub(slot);
-        let ilst = pos - MAX_MATCH_LEN - 1 - usize::from(d);
-        let cand: &[u8; 32] = src[ilst..ilst + 32].try_into().unwrap();
-        let imatch_len = kernel.lcp32_loaded(query, cand);
-        if imatch_len > best_len {
-            best_lst = ilst;
-            best_len = imatch_len;
+    if pos_sub >= WIN_SPAN {
+        let base = pos_sub - WIN_SPAN;
+        let win: &[u8; WIN_LEN] = src[base..base + WIN_LEN].try_into().unwrap();
+        let pos_m32 = (pos - MAX_MATCH_LEN) as u16;
+        let mut best_off = 0usize;
+        let mut best_len = 0usize;
+
+        for &[s0, s1, s2, s3] in chunks {
+            let o0 = usize::from(s0.wrapping_sub(pos_m32));
+            let o1 = usize::from(s1.wrapping_sub(pos_m32));
+            let o2 = usize::from(s2.wrapping_sub(pos_m32));
+            let o3 = usize::from(s3.wrapping_sub(pos_m32));
+
+            let l0 = kernel.lcp32_loaded(query, win[o0..o0 + 32].try_into().unwrap());
+            let l1 = kernel.lcp32_loaded(query, win[o1..o1 + 32].try_into().unwrap());
+            let l2 = kernel.lcp32_loaded(query, win[o2..o2 + 32].try_into().unwrap());
+            let l3 = kernel.lcp32_loaded(query, win[o3..o3 + 32].try_into().unwrap());
+
+            if l0 > best_len {
+                best_len = l0;
+                best_off = o0;
+            }
+            if l1 > best_len {
+                best_len = l1;
+                best_off = o1;
+            }
+            if l2 > best_len {
+                best_len = l2;
+                best_off = o2;
+            }
+            if l3 > best_len {
+                best_len = l3;
+                best_off = o3;
+            }
         }
-    }
 
-    (best_lst, best_len)
+        let best_lst = if best_len > 0 { base + best_off } else { 0 };
+        (best_lst, best_len)
+    } else {
+        let pos_base = pos_sub as u16;
+        let hist = &src[..pos];
+        let mut best_lst = 0usize;
+        let mut best_len = 0usize;
+
+        for &[s0, s1, s2, s3] in chunks {
+            let i0 = pos_sub.saturating_sub(usize::from(pos_base.wrapping_sub(s0)));
+            let i1 = pos_sub.saturating_sub(usize::from(pos_base.wrapping_sub(s1)));
+            let i2 = pos_sub.saturating_sub(usize::from(pos_base.wrapping_sub(s2)));
+            let i3 = pos_sub.saturating_sub(usize::from(pos_base.wrapping_sub(s3)));
+
+            let l0 = kernel.lcp32_loaded(query, hist[i0..i0 + 32].try_into().unwrap());
+            let l1 = kernel.lcp32_loaded(query, hist[i1..i1 + 32].try_into().unwrap());
+            let l2 = kernel.lcp32_loaded(query, hist[i2..i2 + 32].try_into().unwrap());
+            let l3 = kernel.lcp32_loaded(query, hist[i3..i3 + 32].try_into().unwrap());
+
+            if l0 > best_len {
+                best_len = l0;
+                best_lst = i0;
+            }
+            if l1 > best_len {
+                best_len = l1;
+                best_lst = i1;
+            }
+            if l2 > best_len {
+                best_len = l2;
+                best_lst = i2;
+            }
+            if l3 > best_len {
+                best_len = l3;
+                best_lst = i3;
+            }
+        }
+
+        (best_lst, best_len)
+    }
 }
 
 /// Encode `src` into `dst` at Level 4 (`light_keen`), reusing `scratch`.
@@ -122,9 +187,11 @@ fn encode_l4_with<K: LcpKernel>(
         crate::zone!("light.encode.parse");
         while pos + MAX_MATCH_LEN <= match_end_limit {
             while pos >= hpos + HASHTAB_LAG + BATCH {
+                let win: &[u8; BATCH + 3] = src[hpos..hpos + BATCH + 3].try_into().unwrap();
                 for i in 0..BATCH {
                     let p = hpos + i;
-                    let hsh = hash4(load_u32_le(src, p));
+                    let v = u32::from_le_bytes(win[i..i + 4].try_into().unwrap());
+                    let hsh = hash4(v);
                     let idx = usize::from(hashtab_idx[hsh]);
                     hashtab[hsh][idx] = p as u16;
                     hashtab_idx[hsh] = if idx == HASHTAB_WID - 1 {
@@ -207,7 +274,7 @@ fn encode_l4_with<K: LcpKernel>(
                 regime = regime.clamp(0, REGIME_CAP);
 
                 let dis = pos - lst;
-                writer.emit_sequence(&src[lit..pos], dis, match_len)?;
+                writer.emit_sequence_from(src, lit, pos, dis, match_len)?;
 
                 pos += match_len;
                 lit = pos;

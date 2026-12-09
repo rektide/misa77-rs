@@ -98,22 +98,14 @@ impl LiveSet {
     #[inline(always)]
     fn prev(&self, i: usize) -> Option<usize> {
         let w = i >> 6;
-        let mask = if (i & 63) != 0 {
-            (1u64 << (i & 63)) - 1
-        } else {
-            0
-        };
+        let mask = (1u64 << (i & 63)) - 1;
         let v = self.l0[w] & mask;
         if v != 0 {
             return Some((w << 6) + 63 - (v.leading_zeros() as usize));
         }
 
         let w1 = w >> 6;
-        let m1 = if (w & 63) != 0 {
-            (1u64 << (w & 63)) - 1
-        } else {
-            0
-        };
+        let m1 = (1u64 << (w & 63)) - 1;
         let v1 = self.l1[w1] & m1;
         if v1 != 0 {
             let w0 = (w1 << 6) + 63 - (v1.leading_zeros() as usize);
@@ -121,11 +113,7 @@ impl LiveSet {
         }
 
         let w2 = w1 >> 6;
-        let m2 = if (w1 & 63) != 0 {
-            (1u64 << (w1 & 63)) - 1
-        } else {
-            0
-        };
+        let m2 = (1u64 << (w1 & 63)) - 1;
         for t in (0..=w2).rev() {
             let v2 = self.l2[t] & if t == w2 { m2 } else { u64::MAX };
             if v2 == 0 {
@@ -142,22 +130,14 @@ impl LiveSet {
     #[inline(always)]
     fn next(&self, i: usize) -> Option<usize> {
         let w = i >> 6;
-        let mask = if (i & 63) == 63 {
-            0
-        } else {
-            !((2u64 << (i & 63)) - 1)
-        };
+        let mask = (u64::MAX << (i & 63)) << 1;
         let v = self.l0[w] & mask;
         if v != 0 {
             return Some((w << 6) + (v.trailing_zeros() as usize));
         }
 
         let w1 = w >> 6;
-        let m1 = if (w & 63) == 63 {
-            0
-        } else {
-            !((2u64 << (w & 63)) - 1)
-        };
+        let m1 = (u64::MAX << (w & 63)) << 1;
         let v1 = self.l1[w1] & m1;
         if v1 != 0 {
             let w0 = (w1 << 6) + (v1.trailing_zeros() as usize);
@@ -165,11 +145,7 @@ impl LiveSet {
         }
 
         let w2 = w1 >> 6;
-        let m2 = if (w1 & 63) == 63 {
-            0
-        } else {
-            !((2u64 << (w1 & 63)) - 1)
-        };
+        let m2 = (u64::MAX << (w1 & 63)) << 1;
         for t in w2..self.l2.len() {
             let v2 = self.l2[t] & if t == w2 { m2 } else { u64::MAX };
             if v2 == 0 {
@@ -337,12 +313,37 @@ fn encode_l5_with<K: LcpKernel>(
                 let mut best = 0usize;
                 let mut best_dis = 0u32;
 
-                for q in [opt.live.prev(r), opt.live.next(r)].into_iter().flatten() {
-                    let s = seg0 + (opt.sa[q] as usize);
-                    let l = lcp_long(&kernel, &src[p..], &src[s..], limit);
-                    if l > best {
-                        best = l;
-                        best_dis = (p - s) as u32;
+                let prev_q = opt.live.prev(r);
+                let next_q = opt.live.next(r);
+                if limit == MAX_MATCH_LEN {
+                    let query_arr: &[u8; 32] = src[p..p + 32].try_into().unwrap();
+                    let query = kernel.load_query(query_arr);
+                    if let Some(q) = prev_q {
+                        let s = seg0 + (opt.sa[q] as usize);
+                        let cand: &[u8; 32] = src[s..s + 32].try_into().unwrap();
+                        let l = kernel.lcp32_loaded(query, cand);
+                        if l > best {
+                            best = l;
+                            best_dis = (p - s) as u32;
+                        }
+                    }
+                    if let Some(q) = next_q {
+                        let s = seg0 + (opt.sa[q] as usize);
+                        let cand: &[u8; 32] = src[s..s + 32].try_into().unwrap();
+                        let l = kernel.lcp32_loaded(query, cand);
+                        if l > best {
+                            best = l;
+                            best_dis = (p - s) as u32;
+                        }
+                    }
+                } else {
+                    for q in [prev_q, next_q].into_iter().flatten() {
+                        let s = seg0 + (opt.sa[q] as usize);
+                        let l = lcp_long(&kernel, &src[p..], &src[s..], limit);
+                        if l > best {
+                            best = l;
+                            best_dis = (p - s) as u32;
+                        }
                     }
                 }
 
@@ -383,45 +384,60 @@ fn encode_l5_with<K: LcpKernel>(
             } else {
                 g_run + 255 - (g_run - LIT_LIM) % 255
             };
+            let dp = &mut opt.dp[..=blen];
+            let arr = &mut opt.arr[..=blen];
+            let max_len = &opt.max_len[..blen];
+            let match_dis = &opt.match_dis[..blen];
+
             if bs == 0 {
-                opt.dp[0] = qstar_cost;
+                dp[0] = qstar_cost;
             }
 
-            for p in bs..=be {
-                let i = p - bs;
-                if p > bs {
+            for i in 0..blen {
+                if i > 0 {
                     g_run += 1;
                     if g_run >= g_next {
                         g_cost += 1;
                         g_next = g_run + 255;
                     }
                     g_cost += 1;
-                    if opt.dp[i] <= g_cost {
-                        g_cost = opt.dp[i];
+                    let di = dp[i];
+                    if di <= g_cost {
+                        g_cost = di;
                         g_run = 0;
                         g_next = LIT_LIM;
                     }
                 }
 
-                let lmax = if i < blen {
-                    usize::from(opt.max_len[i])
-                } else {
-                    0
-                };
+                let lmax = usize::from(max_len[i]);
                 if lmax >= MIN_MATCH_LEN {
                     let c = g_cost + 3;
-                    let dis = opt.match_dis[i];
-                    for len in MIN_MATCH_LEN..=lmax {
-                        let q = i + len;
-                        if c < opt.dp[q] {
-                            opt.dp[q] = c;
-                            opt.arr[q] = Arrival {
+                    let dis = match_dis[i];
+                    let dp_win = &mut dp[i + MIN_MATCH_LEN..=i + lmax];
+                    let arr_win = &mut arr[i + MIN_MATCH_LEN..=i + lmax];
+                    for (k, (d, a)) in dp_win.iter_mut().zip(arr_win.iter_mut()).enumerate() {
+                        if c < *d {
+                            *d = c;
+                            *a = Arrival {
                                 dis,
-                                len: len as u32,
+                                len: (MIN_MATCH_LEN + k) as u32,
                                 lit_run: g_run,
                             };
                         }
                     }
+                }
+            }
+
+            if blen > 0 {
+                g_run += 1;
+                if g_run >= g_next {
+                    g_cost += 1;
+                }
+                g_cost += 1;
+                let di = dp[blen];
+                if di <= g_cost {
+                    g_cost = di;
+                    g_run = 0;
                 }
             }
 
@@ -463,7 +479,7 @@ fn encode_l5_with<K: LcpKernel>(
             }
 
             for tok in opt.block_tokens.iter().rev() {
-                writer.emit_sequence(&src[lit..tok.match_start], tok.dis, tok.len)?;
+                writer.emit_sequence_from(src, lit, tok.match_start, tok.dis, tok.len)?;
                 lit = tok.match_start + tok.len;
             }
 
