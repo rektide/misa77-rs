@@ -162,23 +162,3 @@ pub(crate) fn mlen_loaded<K: LcpKernel>(
     }
     len.min(max_len)
 }
-
-/// Match length between `src[at..]` and `src[cand..]`, capped at `max_len`.
-///
-/// Precondition: `at + 32 <= src.len()` and `cand + 32 <= src.len()`, and `head == src[at..at + 32]`.
-#[inline(always)]
-pub(crate) fn mlen<K: LcpKernel>(
-    kernel: &K,
-    src: &[u8],
-    at: usize,
-    cand: usize,
-    head: &[u8; 32],
-    max_len: usize,
-) -> usize {
-    let cand_head: &[u8; 32] = src[cand..cand + 32].try_into().unwrap();
-    let mut len = kernel.lcp32(head, cand_head);
-    if len == 32 && max_len > 32 {
-        len += lcp_bounded(kernel, &src[at + 32..], &src[cand + 32..], max_len - 32);
-    }
-    len.min(max_len)
-}
