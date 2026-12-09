@@ -42,10 +42,12 @@ pub fn write_small(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
 /// on oversized caller buffers and requiring zero heap allocation.
 pub struct LightWriter<'a> {
     dst: &'a mut [u8],
-    cap: usize,
+    orig_available: usize,
     front: usize,
     back: usize,
+    #[cfg(debug_assertions)]
     src_len: usize,
+    #[cfg(debug_assertions)]
     produced: usize,
 }
 
@@ -58,11 +60,12 @@ impl<'a> LightWriter<'a> {
         debug_assert!(src_len > LIGHT_SMALL_LIM as usize);
         let bound_u64 = compress_bound(src_len as u64, Level::L3)?;
         let bound = usize::try_from(bound_u64).unwrap_or(usize::MAX);
+        let orig_available = dst.len();
         let min_stream = NON_SMALL_PREFIX + LITERAL_SUFFIX_MIN;
-        if dst.len() < min_stream {
+        if orig_available < min_stream {
             return Err(Error::OutputBufferTooSmall {
                 needed: bound,
-                available: dst.len(),
+                available: orig_available,
             });
         }
 
@@ -72,15 +75,60 @@ impl<'a> LightWriter<'a> {
         };
         dst[..HEADER_SIZE].copy_from_slice(&hdr.to_bytes());
 
-        let cap = dst.len().min(bound);
+        let cap = orig_available.min(bound);
         Ok(Self {
-            dst,
-            cap,
+            dst: &mut dst[..cap],
+            orig_available,
             front: NON_SMALL_PREFIX,
             back: cap,
+            #[cfg(debug_assertions)]
             src_len,
+            #[cfg(debug_assertions)]
             produced: 0,
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn oom_err(&self, ctrl_len: usize, lit_len: usize) -> Error {
+        let lit_written = self.dst.len() - self.back;
+        let needed = self.front + ctrl_len + lit_written + lit_len + LITERAL_SUFFIX_MIN;
+        Error::OutputBufferTooSmall {
+            needed,
+            available: self.orig_available,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_ctrl_long(
+        &mut self,
+        lit_len: usize,
+        dist: usize,
+        match_len: usize,
+    ) -> Result<(), Error> {
+        let ext_bytes = (lit_len - 7) / 255 + 1;
+        let ctrl_len = 3 + ext_bytes;
+        if self.back - self.front < ctrl_len + lit_len {
+            return Err(self.oom_err(ctrl_len, lit_len));
+        }
+        let norm_match = (match_len - MIN_MATCH_LEN + 1) as u8;
+        let dbytes = ((dist - MIN_DIS) as u16).to_le_bytes();
+        let ctrl = &mut self.dst[self.front..self.front + 3];
+        ctrl[0] = (7u8 << 5) | norm_match;
+        ctrl[1] = dbytes[0];
+        ctrl[2] = dbytes[1];
+        self.front += 3;
+
+        let mut rem = lit_len - 7;
+        while rem >= 255 {
+            self.dst[self.front] = 255;
+            self.front += 1;
+            rem -= 255;
+        }
+        self.dst[self.front] = rem as u8;
+        self.front += 1;
+        Ok(())
     }
 
     /// Emit one `(literals, dist, match_len)` Light sequence.
@@ -98,48 +146,87 @@ impl<'a> LightWriter<'a> {
         debug_assert!((MIN_DIS..=MAX_DIS).contains(&dist));
 
         let lit_len = literals.len();
-        let lrem = lit_len.min(7);
-        let ext_bytes = if lrem == 7 {
-            (lit_len - 7) / 255 + 1
-        } else {
-            0
-        };
-        let ctrl_len = 3 + ext_bytes;
-        let needed_delta = ctrl_len + lit_len;
-
-        if self.back - self.front < needed_delta {
-            let lit_written = self.cap - self.back;
-            let needed = self.front + ctrl_len + lit_written + lit_len + LITERAL_SUFFIX_MIN;
-            return Err(Error::OutputBufferTooSmall {
-                needed,
-                available: self.dst.len(),
-            });
-        }
-
-        let norm_match = (match_len - MIN_MATCH_LEN + 1) as u8;
-        self.dst[self.front] = ((lrem as u8) << 5) | norm_match;
-        let dbytes = ((dist - MIN_DIS) as u16).to_le_bytes();
-        self.dst[self.front + 1] = dbytes[0];
-        self.dst[self.front + 2] = dbytes[1];
-        self.front += 3;
-
-        if lrem == 7 {
-            let mut rem = lit_len - 7;
-            while rem >= 255 {
-                self.dst[self.front] = 255;
-                self.front += 1;
-                rem -= 255;
+        if lit_len < 7 {
+            if self.back - self.front < 3 + lit_len {
+                return Err(self.oom_err(3, lit_len));
             }
-            self.dst[self.front] = rem as u8;
-            self.front += 1;
+            let norm_match = (match_len - MIN_MATCH_LEN + 1) as u8;
+            let dbytes = ((dist - MIN_DIS) as u16).to_le_bytes();
+            let ctrl = &mut self.dst[self.front..self.front + 3];
+            ctrl[0] = ((lit_len as u8) << 5) | norm_match;
+            ctrl[1] = dbytes[0];
+            ctrl[2] = dbytes[1];
+            self.front += 3;
+        } else {
+            self.emit_ctrl_long(lit_len, dist, match_len)?;
         }
 
         if lit_len > 0 {
-            self.back -= lit_len;
-            self.dst[self.back..self.back + lit_len].copy_from_slice(literals);
+            let old_back = self.back;
+            self.back = old_back - lit_len;
+            self.dst[self.back..old_back].copy_from_slice(literals);
         }
 
-        self.produced += lit_len + match_len;
+        #[cfg(debug_assertions)]
+        {
+            self.produced += lit_len + match_len;
+        }
+        Ok(())
+    }
+
+    /// Emit one Light sequence taking literals directly from `src[lit..pos]`.
+    ///
+    /// Uses a fixed 16-byte wildcard copy into unused gap space when `1 <= lit_len <= 16`,
+    /// `pos >= 16`, and at least 16 gap bytes remain — matching upstream C++'s short-literal
+    /// fast path under `#![forbid(unsafe_code)]`.
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn emit_sequence_from(
+        &mut self,
+        src: &[u8],
+        lit: usize,
+        pos: usize,
+        dist: usize,
+        match_len: usize,
+    ) -> Result<(), Error> {
+        debug_assert!((MIN_MATCH_LEN..=MAX_MATCH_LEN).contains(&match_len));
+        debug_assert!((MIN_DIS..=MAX_DIS).contains(&dist));
+        debug_assert!(lit <= pos && pos <= src.len());
+
+        let lit_len = pos - lit;
+        if lit_len < 7 {
+            if self.back - self.front < 3 + lit_len {
+                return Err(self.oom_err(3, lit_len));
+            }
+            let norm_match = (match_len - MIN_MATCH_LEN + 1) as u8;
+            let dbytes = ((dist - MIN_DIS) as u16).to_le_bytes();
+            let ctrl = &mut self.dst[self.front..self.front + 3];
+            ctrl[0] = ((lit_len as u8) << 5) | norm_match;
+            ctrl[1] = dbytes[0];
+            ctrl[2] = dbytes[1];
+            self.front += 3;
+        } else {
+            self.emit_ctrl_long(lit_len, dist, match_len)?;
+        }
+
+        if lit_len > 0 {
+            let old_back = self.back;
+            let new_back = old_back - lit_len;
+            self.back = new_back;
+            if lit_len <= 16 && pos >= 16 && old_back - self.front >= 16 {
+                let src16: &[u8; 16] = src[pos - 16..pos].try_into().unwrap();
+                let dst16: &mut [u8; 16] =
+                    (&mut self.dst[old_back - 16..old_back]).try_into().unwrap();
+                *dst16 = *src16;
+            } else {
+                self.dst[new_back..old_back].copy_from_slice(&src[lit..pos]);
+            }
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            self.produced += lit_len + match_len;
+        }
         Ok(())
     }
 
@@ -148,19 +235,21 @@ impl<'a> LightWriter<'a> {
     pub fn finish(mut self, suffix: &[u8]) -> Result<usize, Error> {
         crate::zone!("light.encode.emit");
         debug_assert!(suffix.len() >= LITERAL_SUFFIX_MIN);
+        #[cfg(debug_assertions)]
         debug_assert_eq!(self.produced + suffix.len(), self.src_len);
 
-        let lit_bytes = self.cap - self.back;
+        let cap = self.dst.len();
+        let lit_bytes = cap - self.back;
         let total = self.front + lit_bytes + suffix.len();
-        if total > self.cap {
+        if total > cap {
             return Err(Error::OutputBufferTooSmall {
                 needed: total,
-                available: self.dst.len(),
+                available: self.orig_available,
             });
         }
 
-        if self.back < self.cap {
-            self.dst.copy_within(self.back..self.cap, self.front);
+        if self.back < cap {
+            self.dst.copy_within(self.back..cap, self.front);
             self.front += lit_bytes;
         }
 

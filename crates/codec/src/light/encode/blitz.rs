@@ -70,7 +70,7 @@ fn encode_l1_with<K: LcpKernel>(
 
     let mut writer = LightWriter::new(dst, src_len)?;
     let match_end_limit = src_len - LITERAL_SUFFIX_MIN;
-    let hashtab = scratch.prepare_l1(HASH_SIZ);
+    let hashtab = scratch.prepare_l1::<HASH_SIZ>();
 
     let mut lit = 0usize;
     let mut pos = 0usize;
@@ -85,9 +85,10 @@ fn encode_l1_with<K: LcpKernel>(
         crate::zone!("light.encode.parse");
         while pos + MAX_MATCH_LEN <= match_end_limit {
             while pos >= hpos + HASHTAB_LAG + BATCH {
+                let win: &[u8; BATCH + 7] = src[hpos..hpos + BATCH + 7].try_into().unwrap();
                 for i in 0..BATCH {
-                    let p = hpos + i;
-                    hashtab[hash6(load_u64_le(src, p))] = p as u16;
+                    let v = u64::from_le_bytes(win[i..i + 8].try_into().unwrap());
+                    hashtab[hash6(v)] = (hpos + i) as u16;
                 }
                 hpos += BATCH;
             }
@@ -96,12 +97,13 @@ fn encode_l1_with<K: LcpKernel>(
             let mut match_len = 0usize;
 
             if pos > HASHTAB_LAG {
-                let val4 = load_u32_le(src, pos);
-                let entry = hashtab[hash6(load_u64_le(src, pos))];
+                let val8 = load_u64_le(src, pos);
+                let val4 = val8 as u32;
+                let entry = hashtab[hash6(val8)];
                 let d = (pos as u16)
                     .wrapping_sub(entry)
                     .wrapping_sub((HASHTAB_LAG + 1) as u16);
-                let ilst = pos - MAX_MATCH_LEN - 1 - usize::from(d);
+                let ilst = (pos - MAX_MATCH_LEN - 1).saturating_sub(usize::from(d));
 
                 if load_u32_le(src, ilst) == val4 {
                     let query: &[u8; 32] = src[pos..pos + 32].try_into().unwrap();
@@ -147,7 +149,7 @@ fn encode_l1_with<K: LcpKernel>(
                 }
 
                 let dis = pos - lst;
-                writer.emit_sequence(&src[lit..pos], dis, match_len)?;
+                writer.emit_sequence_from(src, lit, pos, dis, match_len)?;
 
                 pos += match_len;
                 lit = pos;

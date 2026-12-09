@@ -105,7 +105,7 @@ fn encode_l4_with<K: LcpKernel>(
 
     let mut writer = LightWriter::new(dst, src_len)?;
     let match_end_limit = src_len - LITERAL_SUFFIX_MIN;
-    let (hashtab, hashtab_idx) = scratch.prepare_l4(HASH_SIZ);
+    let (hashtab, hashtab_idx) = scratch.prepare_l4::<HASH_SIZ>();
 
     let mut lit = 0usize;
     let mut pos = 0usize;

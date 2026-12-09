@@ -50,30 +50,33 @@ impl EncodeScratch {
         }
     }
 
-    /// Zero and return a `len`-entry `u16` table for L1 (`light_blitz`).
-    pub(crate) fn prepare_l1(&mut self, len: usize) -> &mut [u16] {
+    /// Zero and return a fixed-size `N`-entry `u16` table for L1 (`light_blitz`).
+    pub(crate) fn prepare_l1<const N: usize>(&mut self) -> &mut [u16; N] {
         let old_len = self.hashtab6.len();
-        let clear_len = old_len.min(len);
+        let clear_len = old_len.min(N);
         self.hashtab6[..clear_len].fill(0);
-        if old_len < len {
-            self.hashtab6.resize(len, 0);
+        if old_len < N {
+            self.hashtab6.resize(N, 0);
         }
-        &mut self.hashtab6[..len]
+        (&mut self.hashtab6[..N]).try_into().unwrap()
     }
 
-    /// Zero and return `(hashtab6, hashtab4)` for L2 (`light_swift`).
-    pub(crate) fn prepare_l2(&mut self, len: usize) -> (&mut [u16], &mut [u16]) {
+    /// Zero and return fixed-size `(hashtab6, hashtab4)` tables for L2 (`light_swift`).
+    pub(crate) fn prepare_l2<const N: usize>(&mut self) -> (&mut [u16; N], &mut [u16; N]) {
         let old6 = self.hashtab6.len();
-        self.hashtab6[..old6.min(len)].fill(0);
-        if old6 < len {
-            self.hashtab6.resize(len, 0);
+        self.hashtab6[..old6.min(N)].fill(0);
+        if old6 < N {
+            self.hashtab6.resize(N, 0);
         }
         let old4 = self.hashtab4.len();
-        self.hashtab4[..old4.min(len)].fill(0);
-        if old4 < len {
-            self.hashtab4.resize(len, 0);
+        self.hashtab4[..old4.min(N)].fill(0);
+        if old4 < N {
+            self.hashtab4.resize(N, 0);
         }
-        (&mut self.hashtab6[..len], &mut self.hashtab4[..len])
+        (
+            (&mut self.hashtab6[..N]).try_into().unwrap(),
+            (&mut self.hashtab4[..N]).try_into().unwrap(),
+        )
     }
 
     /// Zero and return `(rows, idx)` for L3 (`light_loose`).
@@ -92,19 +95,24 @@ impl EncodeScratch {
         (&mut self.hashtab[..num_rows], &mut self.hashtab_idx[..num_rows])
     }
 
-    /// Zero and return `(buckets, idx)` for L4 (`light_keen`).
-    pub(crate) fn prepare_l4(&mut self, len: usize) -> (&mut [[u16; L4_WID]], &mut [u8]) {
+    /// Zero and return fixed-size `(buckets, idx)` tables for L4 (`light_keen`).
+    pub(crate) fn prepare_l4<const N: usize>(
+        &mut self,
+    ) -> (&mut [[u16; L4_WID]; N], &mut [u8; N]) {
         let old_b = self.l4_buckets.len();
-        self.l4_buckets[..old_b.min(len)].fill([0u16; L4_WID]);
-        if old_b < len {
-            self.l4_buckets.resize(len, [0u16; L4_WID]);
+        self.l4_buckets[..old_b.min(N)].fill([0u16; L4_WID]);
+        if old_b < N {
+            self.l4_buckets.resize(N, [0u16; L4_WID]);
         }
         let old_idx = self.hashtab_idx.len();
-        self.hashtab_idx[..old_idx.min(len)].fill(0);
-        if old_idx < len {
-            self.hashtab_idx.resize(len, 0);
+        self.hashtab_idx[..old_idx.min(N)].fill(0);
+        if old_idx < N {
+            self.hashtab_idx.resize(N, 0);
         }
-        (&mut self.l4_buckets[..len], &mut self.hashtab_idx[..len])
+        (
+            (&mut self.l4_buckets[..N]).try_into().unwrap(),
+            (&mut self.hashtab_idx[..N]).try_into().unwrap(),
+        )
     }
 
     /// Return the reusable L5 (`light_optimal`) workspace, allocating it once lazily.

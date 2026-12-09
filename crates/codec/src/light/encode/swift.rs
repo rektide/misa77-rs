@@ -77,7 +77,7 @@ fn encode_l2_with<K: LcpKernel>(
 
     let mut writer = LightWriter::new(dst, src_len)?;
     let match_end_limit = src_len - LITERAL_SUFFIX_MIN;
-    let (hashtab6, hashtab4) = scratch.prepare_l2(HASH_SIZ);
+    let (hashtab6, hashtab4) = scratch.prepare_l2::<HASH_SIZ>();
 
     let mut lit = 0usize;
     let mut pos = 0usize;
@@ -95,11 +95,14 @@ fn encode_l2_with<K: LcpKernel>(
         crate::zone!("light.encode.parse");
         while pos + MAX_MATCH_LEN <= match_end_limit {
             while pos >= hpos + HASHTAB_LAG + BATCH {
+                debug_assert_eq!(hpos & 1, 0);
+                let win: &[u8; BATCH + 7] = src[hpos..hpos + BATCH + 7].try_into().unwrap();
                 for i in 0..BATCH {
                     let p = hpos + i;
-                    hashtab6[hash6(load_u64_le(src, p))] = p as u16;
-                    if (p & 1) == 0 {
-                        hashtab4[hash4(load_u32_le(src, p))] = p as u16;
+                    let v = u64::from_le_bytes(win[i..i + 8].try_into().unwrap());
+                    hashtab6[hash6(v)] = p as u16;
+                    if (i & 1) == 0 {
+                        hashtab4[hash4(v as u32)] = p as u16;
                     }
                 }
                 hpos += BATCH;
@@ -111,29 +114,31 @@ fn encode_l2_with<K: LcpKernel>(
             if pos > HASHTAB_LAG {
                 let mut rep_hit = false;
                 if rep_dis != 0 {
+                    let rpos = pos.saturating_sub(rep_dis);
                     let query: &[u8; 32] = src[pos..pos + 32].try_into().unwrap();
-                    let prev: &[u8; 32] =
-                        src[pos - rep_dis..pos - rep_dis + 32].try_into().unwrap();
+                    let prev: &[u8; 32] = src[rpos..rpos + 32].try_into().unwrap();
                     if kernel.lcp32(query, prev) == MAX_MATCH_LEN {
-                        lst = pos - rep_dis;
+                        lst = rpos;
                         match_len = MAX_MATCH_LEN;
                         rep_hit = true;
                     }
                 }
 
                 if !rep_hit {
-                    let val4 = load_u32_le(src, pos);
+                    let val8 = load_u64_le(src, pos);
+                    let val4 = val8 as u32;
+                    let pos_sub = pos - MAX_MATCH_LEN - 1;
                     let d = (pos as u16)
-                        .wrapping_sub(hashtab6[hash6(load_u64_le(src, pos))])
+                        .wrapping_sub(hashtab6[hash6(val8)])
                         .wrapping_sub((HASHTAB_LAG + 1) as u16);
-                    let mut ilst = pos - MAX_MATCH_LEN - 1 - usize::from(d);
+                    let mut ilst = pos_sub.saturating_sub(usize::from(d));
                     let mut hit = load_u32_le(src, ilst) == val4;
 
                     if !hit && cand_len == 0 {
                         let d4 = (pos as u16)
                             .wrapping_sub(hashtab4[hash4(val4)])
                             .wrapping_sub((HASHTAB_LAG + 1) as u16);
-                        ilst = pos - MAX_MATCH_LEN - 1 - usize::from(d4);
+                        ilst = pos_sub.saturating_sub(usize::from(d4));
                         hit = load_u32_le(src, ilst) == val4;
                     }
 
@@ -191,7 +196,7 @@ fn encode_l2_with<K: LcpKernel>(
                 regime = regime.clamp(0, REGIME_CAP);
 
                 let dis = pos - lst;
-                writer.emit_sequence(&src[lit..pos], dis, match_len)?;
+                writer.emit_sequence_from(src, lit, pos, dis, match_len)?;
 
                 rep_dis = if match_len == MAX_MATCH_LEN { dis } else { 0 };
                 pos += match_len;
