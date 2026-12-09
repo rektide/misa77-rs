@@ -842,6 +842,17 @@ impl EntropyBlockCoder {
             .expect("EntropyBlockCoder::reset must be called first")
     }
 
+    /// Borrow the active [`PriceTable`], mutable token buffer, and carried repeat distance
+    /// simultaneously without per-call `Option` checks in parser inner loops.
+    #[inline]
+    pub(crate) fn parse_parts_mut(&mut self) -> (&PriceTable, &mut Vec<Token>, u32) {
+        let prices = self
+            .prices
+            .as_deref()
+            .expect("EntropyBlockCoder::reset must be called first");
+        (prices, &mut self.tokens, self.rep_dis)
+    }
+
     /// Populate `self.prices` with the fixed first-block prior table.
     pub fn prior_prices(&mut self) {
         #[cfg(feature = "std")]
@@ -942,8 +953,14 @@ impl EntropyBlockCoder {
                 let plain_slice = &src[pos..pos + lits];
                 let ref_slice = &src[pos - r..pos - r + lits];
                 st.lit[0].extend_from_slice(plain_slice);
-                for (&b, &p) in plain_slice.iter().zip(ref_slice.iter()) {
-                    st.lit[1].push(b.wrapping_sub(p));
+                let old_len = st.lit[1].len();
+                st.lit[1].resize(old_len + lits, 0);
+                for ((dst, &b), &p) in st.lit[1][old_len..]
+                    .iter_mut()
+                    .zip(plain_slice)
+                    .zip(ref_slice)
+                {
+                    *dst = b.wrapping_sub(p);
                 }
                 pos += lits;
             }

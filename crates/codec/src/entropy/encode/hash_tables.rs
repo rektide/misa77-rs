@@ -97,7 +97,8 @@ pub fn push_row<const W: usize>(row: &mut [u32; W], v: u32) {
 /// Insert `v` at index 0 of an 8-slot row, shifting older entries up by one.
 #[inline(always)]
 pub fn push_row8(row: &mut [u32; ROW8], v: u32) {
-    push_row(row, v);
+    let [r0, r1, r2, r3, r4, r5, r6, _] = *row;
+    *row = [v, r0, r1, r2, r3, r4, r5, r6];
 }
 
 /// Return an 8-bit mask whose bit `i` is set iff `(row[i] >> 24) == tag`.

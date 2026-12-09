@@ -256,14 +256,42 @@ pub fn write_streams(dst: &mut [u8], s: &[u8], len: &[u8; SYMBOL_CNT]) -> usize 
 /// Exact encoded byte size produced by [`write_table`] + [`write_streams`] for `s` under `len`.
 #[must_use]
 pub fn coded_size(s: &[u8], len: &[u8; SYMBOL_CNT]) -> usize {
-    let mut bits = [0usize; PAYLOAD_SPLIT];
-    let mut k = 0usize;
-    for &b in s.iter().rev() {
+    let mut b0 = 0usize;
+    let mut b1 = 0usize;
+    let mut b2 = 0usize;
+    let mut b3 = 0usize;
+    let mut b4 = 0usize;
+    let mut b5 = 0usize;
+    let mut b6 = 0usize;
+    let mut b7 = 0usize;
+    let mut b8 = 0usize;
+    let mut b9 = 0usize;
+    let mut b10 = 0usize;
+    let mut b11 = 0usize;
+
+    // Decode index `j` processes `s[n - 1 - j]` into stream `j % 12`.
+    // Walking 12-byte chunks from the end keeps `j % 12` constant per lane:
+    // `chunk[11]` -> lane 0, `chunk[10]` -> lane 1, ..., `chunk[0]` -> lane 11.
+    let rem_len = s.len() % PAYLOAD_SPLIT;
+    let (head, tail) = s.split_at(rem_len);
+    let (chunks, _) = tail.as_chunks::<PAYLOAD_SPLIT>();
+    for c in chunks.iter().rev() {
+        b0 += usize::from(len[c[11] as usize]);
+        b1 += usize::from(len[c[10] as usize]);
+        b2 += usize::from(len[c[9] as usize]);
+        b3 += usize::from(len[c[8] as usize]);
+        b4 += usize::from(len[c[7] as usize]);
+        b5 += usize::from(len[c[6] as usize]);
+        b6 += usize::from(len[c[5] as usize]);
+        b7 += usize::from(len[c[4] as usize]);
+        b8 += usize::from(len[c[3] as usize]);
+        b9 += usize::from(len[c[2] as usize]);
+        b10 += usize::from(len[c[1] as usize]);
+        b11 += usize::from(len[c[0] as usize]);
+    }
+    let mut bits = [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11];
+    for (k, &b) in head.iter().rev().enumerate() {
         bits[k] += usize::from(len[b as usize]);
-        k += 1;
-        if k == PAYLOAD_SPLIT {
-            k = 0;
-        }
     }
     let mut size = table_size(len) + SIZE_FIELDS;
     for b in bits {
