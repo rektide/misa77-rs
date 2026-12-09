@@ -21,20 +21,44 @@ const DEC_LITERAL_COPY: usize = 16;
 const VECTOR_WIDTH: usize = 32;
 const GROUP_SEQS: usize = 4;
 const GROUP_CTRL: usize = GROUP_SEQS * 3;
-// Sized to the full bit-field domains (raw_lit <= 7, raw_match <= 31 -> match_len <= 34)
-// so LLVM eliminates every inner slice bounds check via pure KnownBits.
+// `FAST_STEP` guarantees `step <= 38` on the fast path, while `raw_lit = token >> 5`
+// has KnownBits `<= 7`. Sizing `*_MAX_OUT` to `(SEQS - 1) * 38 + 7 + 32` lets LLVM
+// prove every inner slice access (including the final sequence's 32B match write)
+// is in bounds with zero panicking checks.
 const GROUP_MAX_LIT: usize = GROUP_SEQS * 7; // 28
-const GROUP_MAX_OUT: usize = GROUP_SEQS * (7 + 31 + (MIN_MATCH_LEN - 1)); // 164
-const GROUP_LIT_WIN: usize = GROUP_MAX_LIT + DEC_LITERAL_COPY; // 44
+const GROUP_MAX_OUT: usize = (GROUP_SEQS - 1) * 38 + 7 + VECTOR_WIDTH; // 153
 const GROUP_MIN_SRC: usize = GROUP_CTRL + GROUP_MAX_LIT + DEC_LITERAL_COPY; // 56
 
 const MAIN_SEQS: usize = 8;
 const MAIN_CTRL: usize = MAIN_SEQS * 3; // 24
 const MAIN_MAX_LIT: usize = MAIN_SEQS * 7; // 56
-const MAIN_MAX_OUT: usize = MAIN_SEQS * (7 + 31 + (MIN_MATCH_LEN - 1)); // 328
-const MAIN_LIT_WIN: usize = MAIN_MAX_LIT + DEC_LITERAL_COPY; // 72
+const MAIN_MAX_OUT: usize = (MAIN_SEQS - 1) * 38 + 7 + VECTOR_WIDTH; // 305
 const MAIN_MIN_SRC: usize = MAIN_CTRL + MAIN_MAX_LIT + DEC_LITERAL_COPY; // 96
-const MAIN_DST_WIN: usize = MAX_DIS + MAIN_MAX_OUT; // 65_896
+const MAIN_DST_WIN: usize = MAX_DIS + MAIN_MAX_OUT; // 65_873
+
+const FAST_STEP_MAX: u8 = 6 + MAX_MATCH_LEN as u8; // 38
+const FAST_STEP_SLOW: u8 = 0xFF;
+
+/// Single-lookup fast-path validator and combined output advance (`raw_lit + match_len`).
+///
+/// Entry `token` is `raw_lit + match_len` (`4..=38`) iff `raw_lit < 7` (`token < 0xE0`)
+/// and `raw_match in 1..=29`, or `FAST_STEP_SLOW` (`0xFF`) otherwise.
+/// Checking `step > FAST_STEP_MAX` validates both conditions in a single branch,
+/// exposes `step <= 38` to LLVM range analysis for bounds-check elimination, and
+/// collapses the loop-carried `op` update to a single 1-cycle `op += step` add.
+static FAST_STEP: [u8; 256] = {
+    let mut table = [FAST_STEP_SLOW; 256];
+    let mut t = 0usize;
+    while t < 256 {
+        let raw_lit = t >> 5;
+        let raw_match = t & 0x1F;
+        if raw_lit < 7 && raw_match >= 1 && raw_match <= (MAX_MATCH_LEN - MIN_MATCH_LEN + 1) {
+            table[t] = (raw_lit + raw_match + (MIN_MATCH_LEN - 1)) as u8;
+        }
+        t += 1;
+    }
+    table
+};
 
 trait CopyKernel: Copy {
     fn copy16(self, src: &[u8; 16], dst: &mut [u8; 16]);
@@ -225,53 +249,50 @@ fn decode_fast_main_loop_with<K: CopyKernel>(
     }
 
     // Phase 1: grouped prefix (`out < MAX_DIS`), checking `dist <= out` per sequence.
-    if let Some(prefix_out_lim) = loop_limit.checked_sub(GROUP_MAX_OUT) {
-        let prefix_lim = MAX_DIS.min(prefix_out_lim);
+    // Fixed-size `[u8; MAX_DIS + GROUP_MAX_OUT]` eliminates all inner dst bounds checks.
+    if loop_limit >= MAX_DIS + GROUP_MAX_OUT {
         loop {
-            if out >= prefix_lim || front > back || back + DEC_LITERAL_COPY > src.len() {
+            if out >= MAX_DIS || front > back || back + DEC_LITERAL_COPY > src.len() {
                 break;
             }
             let hit_slow = {
-                let dst_inner = &mut dst[..loop_limit];
+                let dst_prefix: &mut [u8; MAX_DIS + GROUP_MAX_OUT] =
+                    (&mut dst[..MAX_DIS + GROUP_MAX_OUT]).try_into().unwrap();
                 let mut win_src = &src[front..back + DEC_LITERAL_COPY];
                 let mut f = front;
                 let mut o = out;
                 let mut hit = false;
 
-                while o < prefix_lim && win_src.len() >= GROUP_MIN_SRC {
+                while o < MAX_DIS && win_src.len() >= GROUP_MIN_SRC {
                     let ctrl: &[u8; GROUP_CTRL] = win_src[..GROUP_CTRL].try_into().unwrap();
-                    let lit_win: &[u8; GROUP_LIT_WIN] =
-                        win_src[win_src.len() - GROUP_LIT_WIN..].try_into().unwrap();
-                    let mut lp = GROUP_MAX_LIT;
+                    let mut cur = win_src;
 
                     macro_rules! prefix_seq {
                         ($k:expr) => {{
                             let token = ctrl[3 * $k];
-                            let raw_lit = (token >> 5) as usize;
-                            let rm1 = (token & 0x1F).wrapping_sub(1);
-                            if token >= 0xE0 || rm1 >= (MAX_MATCH_LEN - MIN_MATCH_LEN + 1) as u8 {
-                                let new_len = (win_src.len() - GROUP_MAX_LIT) + lp;
-                                win_src = &win_src[3 * $k..new_len];
+                            let step = FAST_STEP[token as usize];
+                            if step > FAST_STEP_MAX {
+                                win_src = &cur[3 * $k..];
                                 f += 3 * $k;
                                 hit = true;
                                 break;
                             }
-                            let match_len = rm1 as usize + MIN_MATCH_LEN;
+                            let raw_lit = (token >> 5) as usize;
                             let dist = MIN_DIS
                                 + u16::from_le_bytes([ctrl[3 * $k + 1], ctrl[3 * $k + 2]]) as usize;
-                            lp -= raw_lit;
+                            cur = &cur[..cur.len() - raw_lit];
                             kernel.copy16(
-                                lit_win[lp..lp + DEC_LITERAL_COPY].try_into().unwrap(),
-                                (&mut dst_inner[o..o + DEC_LITERAL_COPY])
+                                cur[cur.len() - DEC_LITERAL_COPY..].try_into().unwrap(),
+                                (&mut dst_prefix[o..o + DEC_LITERAL_COPY])
                                     .try_into()
                                     .unwrap(),
                             );
-                            o += raw_lit;
-                            if dist > o {
+                            let match_o = o + raw_lit;
+                            if dist > match_o {
                                 return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
                             }
-                            kernel.copy32_within(dst_inner, o - dist, o);
-                            o += match_len;
+                            kernel.copy32_within(dst_prefix, match_o - dist, match_o);
+                            o += step as usize;
                         }};
                     }
 
@@ -280,8 +301,7 @@ fn decode_fast_main_loop_with<K: CopyKernel>(
                     prefix_seq!(2);
                     prefix_seq!(3);
 
-                    let new_len = (win_src.len() - GROUP_MAX_LIT) + lp;
-                    win_src = &win_src[GROUP_CTRL..new_len];
+                    win_src = &cur[GROUP_CTRL..];
                     f += GROUP_CTRL;
                 }
 
@@ -325,42 +345,38 @@ fn decode_fast_main_loop_with<K: CopyKernel>(
 
             while out_base <= out_base_lim && win_src.len() >= MAIN_MIN_SRC {
                 let ctrl: &[u8; MAIN_CTRL] = win_src[..MAIN_CTRL].try_into().unwrap();
-                let lit_win: &[u8; MAIN_LIT_WIN] =
-                    win_src[win_src.len() - MAIN_LIT_WIN..].try_into().unwrap();
+                let mut cur = win_src;
                 let dst_win: &mut [u8; MAIN_DST_WIN] = (&mut dst_inner
                     [out_base..out_base + MAIN_DST_WIN])
                     .try_into()
                     .unwrap();
 
-                let mut lp = MAIN_MAX_LIT;
                 let mut op = MAX_DIS;
 
                 macro_rules! main_seq {
                     ($k:expr) => {{
                         let token = ctrl[3 * $k];
-                        let raw_lit = (token >> 5) as usize;
-                        let rm1 = (token & 0x1F).wrapping_sub(1);
-                        if token >= 0xE0 || rm1 >= (MAX_MATCH_LEN - MIN_MATCH_LEN + 1) as u8 {
-                            let new_len = (win_src.len() - MAIN_MAX_LIT) + lp;
-                            win_src = &win_src[3 * $k..new_len];
+                        let step = FAST_STEP[token as usize];
+                        if step > FAST_STEP_MAX {
+                            win_src = &cur[3 * $k..];
                             f += 3 * $k;
                             out_base += op - MAX_DIS;
                             hit = true;
                             break;
                         }
-                        let match_len = rm1 as usize + MIN_MATCH_LEN;
+                        let raw_lit = (token >> 5) as usize;
                         let dist = MIN_DIS
                             + u16::from_le_bytes([ctrl[3 * $k + 1], ctrl[3 * $k + 2]]) as usize;
-                        lp -= raw_lit;
+                        cur = &cur[..cur.len() - raw_lit];
                         kernel.copy16(
-                            lit_win[lp..lp + DEC_LITERAL_COPY].try_into().unwrap(),
+                            cur[cur.len() - DEC_LITERAL_COPY..].try_into().unwrap(),
                             (&mut dst_win[op..op + DEC_LITERAL_COPY])
                                 .try_into()
                                 .unwrap(),
                         );
-                        op += raw_lit;
-                        kernel.copy32_within(dst_win, op - dist, op);
-                        op += match_len;
+                        let match_op = op + raw_lit;
+                        kernel.copy32_within(dst_win, match_op - dist, match_op);
+                        op += step as usize;
                     }};
                 }
 
@@ -373,8 +389,7 @@ fn decode_fast_main_loop_with<K: CopyKernel>(
                 main_seq!(6);
                 main_seq!(7);
 
-                let new_len = (win_src.len() - MAIN_MAX_LIT) + lp;
-                win_src = &win_src[MAIN_CTRL..new_len];
+                win_src = &cur[MAIN_CTRL..];
                 f += MAIN_CTRL;
                 out_base += op - MAX_DIS;
             }
@@ -835,6 +850,24 @@ mod tests {
         }
         out.extend_from_slice(suffix);
         out
+    }
+
+    #[test]
+    fn fast_step_table_matches_scalar_token_rules() {
+        for t in 0u8..=255 {
+            let raw_lit = (t >> 5) as usize;
+            let raw_match = (t & 0x1F) as usize;
+            let entry = FAST_STEP[t as usize];
+            let valid_fast = raw_lit < 7 && (1..=(MAX_MATCH_LEN - MIN_MATCH_LEN + 1)).contains(&raw_match);
+            if valid_fast {
+                let expected = (raw_lit + raw_match + (MIN_MATCH_LEN - 1)) as u8;
+                assert_eq!(entry, expected);
+                assert!(entry <= FAST_STEP_MAX);
+            } else {
+                assert_eq!(entry, FAST_STEP_SLOW);
+                assert!(entry > FAST_STEP_MAX);
+            }
+        }
     }
 
     #[test]
