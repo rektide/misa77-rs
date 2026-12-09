@@ -23,7 +23,7 @@ use crate::{
         MODE_SUB, MODE_VANILLA, PREFIX_SIZE, S_LIT, SMALL_LIM, STREAM_CNT, SUFFIX_SIZE,
         encode::{
             EntropyEncodeScratch,
-            hash_tables::{lcp_bounded, load_u64_le},
+            hash_tables::{Row8, lcp_bounded, load_u64_le, mlen_loaded},
         },
         huffman_enc,
         writer::{
@@ -54,6 +54,7 @@ const ALL_LENS: u32 = 32;
 const MAX_ARRIVALS: usize = 3;
 const EMPTY_KEY: u32 = 0x7FFF_FFFF;
 const LANE_PAD: usize = 8;
+const LANE_STAGGER: usize = 168;
 const LINK_LIT: u32 = 7;
 
 const SPAN_SIZE: usize = 1usize << 31;
@@ -78,17 +79,21 @@ struct Match {
 
 #[inline(always)]
 fn load_u16_le(src: &[u8], pos: usize) -> u16 {
-    u16::from_le_bytes([src[pos], src[pos + 1]])
+    let bytes: [u8; 2] = src[pos..pos + 2].try_into().unwrap();
+    u16::from_le_bytes(bytes)
 }
 
 #[inline(always)]
 fn load_u32_le(src: &[u8], pos: usize) -> u32 {
-    u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]])
+    let bytes: [u8; 4] = src[pos..pos + 4].try_into().unwrap();
+    u32::from_le_bytes(bytes)
 }
 
 /// 8-byte-stepped LCP up to `max`, never reading past `max`.
 #[inline(always)]
 fn lcp_scalar(a: &[u8], b: &[u8], max: usize) -> usize {
+    let a = &a[..max];
+    let b = &b[..max];
     let mut i = 0usize;
     while i + 8 <= max {
         let diff = load_u64_le(a, i) ^ load_u64_le(b, i);
@@ -118,9 +123,9 @@ impl MatchLists {
 
 /// Bounded binary-tree match finder (port of upstream `entropy_optimal_detail::tree_finder`).
 ///
-/// Uses index-based `hang` slots into `child` (`#![forbid(unsafe_code)]`) and runs each
-/// position's descent sequentially in position order, which builds the exact same per-hash
-/// binary trees and emits the exact same match lists as upstream's overlapped descents.
+/// Uses index-based `hang` slots into `child` (`#![forbid(unsafe_code)]`) with power-of-2
+/// table masking to eliminate inner-loop bounds checks while producing the exact same
+/// per-hash binary trees and match lists as upstream.
 #[derive(Debug)]
 struct TreeFinder {
     max_dis_here: u32,
@@ -172,25 +177,23 @@ impl TreeFinder {
     const WINDOW: u32 = (1u32 << 23) - 2 - Self::RING;
     const MAX_MATCHES: usize = Self::CMP_MAX as usize;
     const REPLACED_RING: usize = 256;
+    const REPLACED_MASK: usize = Self::REPLACED_RING - 1;
     const HEAD3_BITS: u32 = 18;
+    const HEAD3_MASK: usize = (1usize << Self::HEAD3_BITS) - 1;
 
     const _ASSERTS: () = {
         assert!((Self::WINDOW as usize) <= MAX_DIS);
         assert!(Self::REPLACED_RING >= (Self::RING as usize) + MIN_DIS);
+        assert!(Self::REPLACED_RING.is_power_of_two());
     };
 
     #[inline(always)]
-    fn slot_of(&self, p: u32) -> usize {
-        if self.wrap {
-            (p & self.wrap_mask) as usize
+    fn slot_of_raw(wrap: bool, wrap_mask: u32, p: u32) -> usize {
+        if wrap {
+            (p & wrap_mask) as usize
         } else {
             p as usize
         }
-    }
-
-    #[inline(always)]
-    fn hash4(&self, s: &[u8], p: usize) -> usize {
-        (load_u32_le(s, p).wrapping_mul(Self::HASH_MUL) >> (32 - self.hash_bits)) as usize
     }
 
     #[inline(always)]
@@ -268,8 +271,11 @@ impl TreeFinder {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn add_match(
-        &self,
+    fn add_match_slice(
+        child: &[u32],
+        wrap: bool,
+        wrap_mask: u32,
+        max_dis_here: u32,
         s: &[u8],
         p: u32,
         lim: u32,
@@ -296,7 +302,7 @@ impl TreeFinder {
         let mut y = if before { pair0 } else { pair1 };
         let next_side = usize::from(before);
         let mut steps = Self::SIDE_WALK;
-        while y != Self::NIL && p - y <= self.max_dis_here && steps != 0 {
+        while y != Self::NIL && p - y <= max_dis_here && steps != 0 {
             steps -= 1;
             let l = known
                 + lcp_scalar(
@@ -309,14 +315,16 @@ impl TreeFinder {
                 *match_cnt += 1;
                 *best = l;
             }
-            y = self.child[self.slot_of(y) * 2 + next_side];
+            y = child[Self::slot_of_raw(wrap, wrap_mask, y) * 2 + next_side];
         }
     }
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn replace_node(
-        &mut self,
+    fn replace_node_slice(
+        child: &mut [u32],
+        replaced: &mut [u32; Self::REPLACED_RING],
+        max_dis_here: u32,
         p: u32,
         lim: u32,
         report: bool,
@@ -329,16 +337,16 @@ impl TreeFinder {
         out: &mut [Match; Self::MAX_MATCHES],
         match_cnt: &mut usize,
     ) {
-        self.child[hang1] = pair0;
-        self.child[hang0] = pair1;
-        self.replaced[(p as usize) % Self::REPLACED_RING] = node;
+        child[hang1] = pair0;
+        child[hang0] = pair1;
+        replaced[(p as usize) & Self::REPLACED_MASK] = node;
 
         if report && p - node < MIN_DIS as u32 && lim > *best {
             let mut older = node;
             while older != Self::NIL && p - older < MIN_DIS as u32 {
-                older = self.replaced[(older as usize) % Self::REPLACED_RING];
+                older = replaced[(older as usize) & Self::REPLACED_MASK];
             }
-            if older != Self::NIL && p - older <= self.max_dis_here {
+            if older != Self::NIL && p - older <= max_dis_here {
                 out[*match_cnt] = Match {
                     len: lim,
                     dis: p - older,
@@ -367,38 +375,55 @@ impl TreeFinder {
             0
         };
 
+        let hash_shift = 32 - self.hash_bits;
+        let root_mask = (1usize << self.hash_bits) - 1;
+        let wrap = self.wrap;
+        let wrap_mask = self.wrap_mask;
+        let max_dis_here = self.max_dis_here;
+
+        let root = &mut self.root[..=root_mask];
+        let head2 = &mut self.head2[..1usize << 16];
+        let head3 = &mut self.head3[..=Self::HEAD3_MASK];
+        let child = self.child.as_mut_slice();
+        let replaced = &mut self.replaced;
+
+        let mut head2_next = self.head2_next;
+        let mut head3_next = self.head3_next;
         let mut buf = [Match::default(); Self::MAX_MATCHES];
 
         for p in start_p..be {
             let report = p >= bs && p > covered;
             let mut match_cnt = 0usize;
             let mut best = 2u32;
-            self.replaced[(p as usize) % Self::REPLACED_RING] = Self::NIL;
+            replaced[(p as usize) & Self::REPLACED_MASK] = Self::NIL;
 
             if n - p >= 4 {
                 let lim = Self::CMP_MAX.min(n - p);
+                let v4 = load_u32_le(s, p as usize);
                 if report {
-                    while self.head2_next + MIN_DIS as u32 <= p {
-                        let q = self.head2_next;
-                        self.head2[load_u16_le(s, q as usize) as usize] = q;
-                        self.head2_next += 1;
+                    while head2_next + MIN_DIS as u32 <= p {
+                        let q = head2_next;
+                        head2[load_u16_le(s, q as usize) as usize] = q;
+                        head2_next += 1;
                     }
-                    let c2 = self.head2[load_u16_le(s, p as usize) as usize];
-                    if c2 != Self::NIL && p - c2 <= self.max_dis_here {
-                        let len = lcp_scalar(&s[p as usize..], &s[c2 as usize..], lim as usize) as u32;
+                    let c2 = head2[(v4 & 0xFFFF) as usize];
+                    if c2 != Self::NIL && p - c2 <= max_dis_here {
+                        let len =
+                            lcp_scalar(&s[p as usize..], &s[c2 as usize..], lim as usize) as u32;
                         buf[match_cnt] = Match { len, dis: p - c2 };
                         match_cnt += 1;
                         best = best.max(len);
                     }
 
-                    while self.head3_next + MIN_DIS as u32 <= p {
-                        let q = self.head3_next;
-                        self.head3[Self::hash3(load_u32_le(s, q as usize))] = q;
-                        self.head3_next += 1;
+                    while head3_next + MIN_DIS as u32 <= p {
+                        let q = head3_next;
+                        head3[Self::hash3(load_u32_le(s, q as usize)) & Self::HEAD3_MASK] = q;
+                        head3_next += 1;
                     }
-                    let c3 = self.head3[Self::hash3(load_u32_le(s, p as usize))];
-                    if c3 != Self::NIL && p - c3 <= self.max_dis_here {
-                        let len = lcp_scalar(&s[p as usize..], &s[c3 as usize..], lim as usize) as u32;
+                    let c3 = head3[Self::hash3(v4) & Self::HEAD3_MASK];
+                    if c3 != Self::NIL && p - c3 <= max_dis_here {
+                        let len =
+                            lcp_scalar(&s[p as usize..], &s[c3 as usize..], lim as usize) as u32;
                         if len > best {
                             buf[match_cnt] = Match { len, dis: p - c3 };
                             match_cnt += 1;
@@ -407,10 +432,10 @@ impl TreeFinder {
                     }
                 }
 
-                let h = self.hash4(s, p as usize);
-                let mut node = self.root[h];
-                self.root[h] = p;
-                let p_slot = self.slot_of(p) * 2;
+                let h = ((v4.wrapping_mul(Self::HASH_MUL) >> hash_shift) as usize) & root_mask;
+                let mut node = root[h];
+                root[h] = p;
+                let p_slot = Self::slot_of_raw(wrap, wrap_mask, p) * 2;
                 let mut hang0 = p_slot + 1;
                 let mut hang1 = p_slot;
                 let mut len0 = 0u32;
@@ -418,21 +443,30 @@ impl TreeFinder {
                 let mut steps_left = Self::DEPTH;
 
                 loop {
-                    if node == Self::NIL || p - node > self.max_dis_here || steps_left == 0 {
-                        self.child[hang0] = Self::NIL;
-                        self.child[hang1] = Self::NIL;
+                    if node == Self::NIL || p - node > max_dis_here || steps_left == 0 {
+                        child[hang0] = Self::NIL;
+                        child[hang1] = Self::NIL;
                         break;
                     }
                     steps_left -= 1;
 
-                    let pair_idx = self.slot_of(node) * 2;
-                    let pair0 = self.child[pair_idx];
-                    let pair1 = self.child[pair_idx + 1];
+                    let pair_idx = Self::slot_of_raw(wrap, wrap_mask, node) * 2;
+                    let pair0 = child[pair_idx];
+                    let pair1 = child[pair_idx + 1];
                     let known = len0.min(len1);
-                    let len = Self::compare(s, p as usize, node as usize, known as usize, lim as usize)
-                        as u32;
+                    let len = Self::compare(
+                        s,
+                        p as usize,
+                        node as usize,
+                        known as usize,
+                        lim as usize,
+                    ) as u32;
                     if report && len > best {
-                        self.add_match(
+                        Self::add_match_slice(
+                            child,
+                            wrap,
+                            wrap_mask,
+                            max_dis_here,
                             s,
                             p,
                             lim,
@@ -447,7 +481,10 @@ impl TreeFinder {
                         );
                     }
                     if len == lim {
-                        self.replace_node(
+                        Self::replace_node_slice(
+                            child,
+                            replaced,
+                            max_dis_here,
                             p,
                             lim,
                             report,
@@ -464,12 +501,12 @@ impl TreeFinder {
                     }
 
                     if s[(node + len) as usize] < s[(p + len) as usize] {
-                        self.child[hang1] = node;
+                        child[hang1] = node;
                         hang1 = pair_idx + 1;
                         node = pair1;
                         len1 = len;
                     } else {
-                        self.child[hang0] = node;
+                        child[hang0] = node;
                         hang0 = pair_idx;
                         node = pair0;
                         len0 = len;
@@ -514,6 +551,8 @@ impl TreeFinder {
             out.all.extend_from_slice(&buf[..match_cnt]);
         }
 
+        self.head2_next = head2_next;
+        self.head3_next = head3_next;
         out.first.push(out.all.len() as u32);
     }
 }
@@ -554,11 +593,11 @@ fn pack_flags(flags: &[u8], out: &mut Vec<u8>) {
 #[derive(Debug, Default)]
 struct StrideProposer {
     text: Vec<u8>,
-    head: Vec<u32>,
-    prev: Vec<u32>,
-    try_head: Vec<u64>,
-    try_prev: Vec<u32>,
-    try_id: u64,
+    decided_len: Vec<u8>,
+    decided_rows: Vec<Row8>,
+    try_head: Vec<u32>,
+    try_prev: Vec<u16>,
+    try_id: u16,
     log2_of: Vec<f64>,
     count_bits: Vec<f64>,
     count_bits_len: u32,
@@ -566,7 +605,7 @@ struct StrideProposer {
 }
 
 impl StrideProposer {
-    const NIL: u32 = u32::MAX;
+    const NIL_TRY: u16 = u16::MAX;
     const STRIDES: [u32; 10] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32];
     const GAIN: f64 = 0.15;
     const DEPTH: u32 = 8;
@@ -576,9 +615,19 @@ impl StrideProposer {
     const HASH_MUL: u32 = 2_654_435_761;
     const DECIDED_BITS: u32 = 16;
     const TRIED_BITS: u32 = 15;
+    const POS_BITS: u32 = 18;
+    const POS_MASK: u32 = (1u32 << Self::POS_BITS) - 1;
+    const TAG_MASK: u32 = !Self::POS_MASK;
+    const REL_BITS: u32 = 12;
+    const REL_MASK: u16 = (1u16 << Self::REL_BITS) - 1;
+    const TRY_TAG_MASK: u16 = !Self::REL_MASK;
 
     const _ASSERTS: () = {
         assert!(Self::STRIDES[Self::STRIDES.len() - 1] <= MAX_STRIDE as u32);
+        assert!(BLOCK_SIZE <= (1usize << Self::POS_BITS));
+        assert!(BLOCK_SIZE - 4 < Self::POS_MASK as usize);
+        assert!(CELL_SIZE <= (1usize << Self::REL_BITS));
+        assert!(CELL_SIZE - 4 < Self::REL_MASK as usize);
     };
 
     fn prepare(&mut self, cap: usize) {
@@ -586,18 +635,18 @@ impl StrideProposer {
             self.text.resize(cap + 8, 0);
         }
         let decided_len = 1usize << Self::DECIDED_BITS;
-        if self.head.len() < decided_len {
-            self.head.resize(decided_len, Self::NIL);
+        if self.decided_len.len() < decided_len {
+            self.decided_len.resize(decided_len, 0);
         }
-        if self.prev.len() < cap {
-            self.prev.resize(cap, 0);
+        if self.decided_rows.len() < decided_len {
+            self.decided_rows.resize(decided_len, Row8::default());
         }
         let tried_len = 1usize << Self::TRIED_BITS;
         if self.try_head.len() < tried_len {
             self.try_head.resize(tried_len, 0);
         }
         if self.try_prev.len() < CELL_SIZE {
-            self.try_prev.resize(CELL_SIZE, 0);
+            self.try_prev.resize(CELL_SIZE, Self::NIL_TRY);
         }
         if self.log2_of.len() <= cap {
             let old = self.log2_of.len().max(1);
@@ -609,8 +658,18 @@ impl StrideProposer {
     }
 
     #[inline(always)]
-    fn hash4(v: u32, bits: u32) -> usize {
-        (v.wrapping_mul(Self::HASH_MUL) >> (32 - bits)) as usize
+    fn hash_mix(v: u32) -> u32 {
+        v.wrapping_mul(Self::HASH_MUL)
+    }
+
+    #[inline(always)]
+    fn tag_of(vh: u32) -> u32 {
+        vh << Self::POS_BITS
+    }
+
+    #[inline(always)]
+    fn try_tag_of(vh: u32) -> u16 {
+        ((vh & 0xF) as u16) << Self::REL_BITS
     }
 
     fn entropy_bits(&self, hist: &[u32; 256], n: u32) -> f64 {
@@ -636,14 +695,27 @@ impl StrideProposer {
         bits
     }
 
-    fn estimate(&mut self, p0: usize, p1: usize, bound: f64, end_rep: &mut u32) -> f64 {
-        self.try_id += 1;
-        let try_id = self.try_id;
+    #[inline(always)]
+    fn estimate<KRN: OptimalKernel>(
+        &mut self,
+        kernel: &KRN,
+        p0: usize,
+        p1: usize,
+        bound: f64,
+        end_rep: &mut u32,
+    ) -> f64 {
+        self.try_id = self.try_id.wrapping_add(1);
+        if self.try_id == 0 {
+            self.try_head.fill(0);
+            self.try_id = 1;
+        }
+        let try_id = u32::from(self.try_id);
         let cell_len = (p1 - p0) as u32;
 
         let mut cell_hist = [0u32; 256];
         histogram(&self.text[p0..p1], &mut cell_hist);
-        let lit_bits = Self::MIN_LIT_BITS.max(self.entropy_bits(&cell_hist, cell_len) / f64::from(cell_len));
+        let lit_bits =
+            Self::MIN_LIT_BITS.max(self.entropy_bits(&cell_hist, cell_len) / f64::from(cell_len));
 
         let mut lit_hist = [0u32; 256];
         let mut sub_hist = [0u32; 256];
@@ -653,6 +725,13 @@ impl StrideProposer {
         let mut rep = self.rep_dis as usize;
         let mut run = 0u32;
 
+        let text = &self.text[..p1];
+        let try_head = &mut self.try_head[..1usize << Self::TRIED_BITS];
+        let try_prev = &mut self.try_prev[..p1 - p0];
+        let decided_len = &self.decided_len[..1usize << Self::DECIDED_BITS];
+        let decided_rows = &self.decided_rows[..1usize << Self::DECIDED_BITS];
+        let log2_of = &self.log2_of[..=p1];
+
         let mut p = p0;
         while p < p1 {
             let mut best_len = 0usize;
@@ -661,89 +740,107 @@ impl StrideProposer {
             let mut found = false;
             let mut is_new = false;
 
-            if rep <= p {
-                let len = lcp_scalar(&self.text[p..], &self.text[p - rep..], p1 - p);
+            if rep <= p && text[p] == text[p - rep] {
+                let len = 1 + lcp_scalar(&text[p + 1..], &text[p - rep + 1..], p1 - p - 1);
                 let g = (len as f64) * lit_bits - Self::CMD_BITS;
-                if len != 0 && g > best_gain {
+                if g > best_gain {
                     best_gain = g;
                     best_len = len;
                     found = true;
                 }
             }
 
+            let mut h_try_saved = 0usize;
+            let mut prev_th_saved = 0u32;
+            let mut entry_try_saved = 0u16;
             if p + 4 <= p1 {
-                let v = load_u32_le(&self.text, p);
+                let v = load_u32_le(text, p);
+                let vh = Self::hash_mix(v);
+                let try_tag = Self::try_tag_of(vh);
+                entry_try_saved = try_tag | ((p - p0) as u16);
 
                 // Search tried cell's chain.
-                let th = self.try_head[Self::hash4(v, Self::TRIED_BITS)];
-                let mut q = if (th >> 32) == try_id {
-                    th as u32
+                let h_try = (vh >> (32 - Self::TRIED_BITS)) as usize;
+                h_try_saved = h_try;
+                let th = try_head[h_try];
+                prev_th_saved = th;
+                let mut entry = if (th >> 16) == try_id {
+                    th as u16
                 } else {
-                    Self::NIL
+                    Self::NIL_TRY
                 };
                 let mut steps = Self::DEPTH;
-                while q != Self::NIL && steps != 0 {
+                while entry != Self::NIL_TRY && steps != 0 {
                     steps -= 1;
-                    let qu = q as usize;
-                    let d = p - qu;
-                    if d >= MIN_DIS && load_u32_le(&self.text, qu) == v {
-                        let len = lcp_scalar(&self.text[p..], &self.text[qu..], p1 - p);
-                        let g = (len as f64) * lit_bits
-                            - Self::CMD_BITS
-                            - Self::DIS_BITS
-                            - self.log2_of[d];
-                        if len >= MIN_NEW_TOK_MATCH_LEN && g > best_gain {
-                            best_gain = g;
-                            best_len = len;
-                            best_dis = d;
-                            found = true;
-                            is_new = true;
+                    let rel = (entry & Self::REL_MASK) as usize;
+                    if (entry & Self::TRY_TAG_MASK) == try_tag {
+                        let qu = p0 + rel;
+                        let d = p - qu;
+                        if d >= MIN_DIS && load_u32_le(text, qu) == v {
+                            let len =
+                                4 + lcp_scalar(&text[p + 4..], &text[qu + 4..], p1 - p - 4);
+                            let g = (len as f64) * lit_bits
+                                - Self::CMD_BITS
+                                - Self::DIS_BITS
+                                - log2_of[d];
+                            if len >= MIN_NEW_TOK_MATCH_LEN && g > best_gain {
+                                best_gain = g;
+                                best_len = len;
+                                best_dis = d;
+                                found = true;
+                                is_new = true;
+                            }
                         }
                     }
-                    q = self.try_prev[qu - p0];
+                    entry = try_prev[rel];
                 }
 
-                // Search decided cells' chain.
-                let mut q = self.head[Self::hash4(v, Self::DECIDED_BITS)];
-                let mut steps = Self::DEPTH;
-                while q != Self::NIL && steps != 0 {
-                    steps -= 1;
-                    let qu = q as usize;
-                    let d = p - qu;
-                    if d >= MIN_DIS && load_u32_le(&self.text, qu) == v {
-                        let len = lcp_scalar(&self.text[p..], &self.text[qu..], p1 - p);
-                        let g = (len as f64) * lit_bits
-                            - Self::CMD_BITS
-                            - Self::DIS_BITS
-                            - self.log2_of[d];
-                        if len >= MIN_NEW_TOK_MATCH_LEN && g > best_gain {
-                            best_gain = g;
-                            best_len = len;
-                            best_dis = d;
-                            found = true;
-                            is_new = true;
+                // Search decided cells' contiguous tagged 8-slot row via 8-lane SIMD mask.
+                let h_dec = (vh >> (32 - Self::DECIDED_BITS)) as usize;
+                let dlen = decided_len[h_dec];
+                if dlen != 0 {
+                    let row = &decided_rows[h_dec].0;
+                    let tag = Self::tag_of(vh);
+                    let mut hits = kernel.masked_eqmask8(row, Self::TAG_MASK, tag)
+                        & ((1u32 << u32::from(dlen)) - 1);
+                    while hits != 0 {
+                        let idx = hits.trailing_zeros() as usize;
+                        let qu = (row[idx] & Self::POS_MASK) as usize;
+                        let d = p - qu;
+                        if d >= MIN_DIS && load_u32_le(text, qu) == v {
+                            let len =
+                                4 + lcp_scalar(&text[p + 4..], &text[qu + 4..], p1 - p - 4);
+                            let g = (len as f64) * lit_bits
+                                - Self::CMD_BITS
+                                - Self::DIS_BITS
+                                - log2_of[d];
+                            if len >= MIN_NEW_TOK_MATCH_LEN && g > best_gain {
+                                best_gain = g;
+                                best_len = len;
+                                best_dis = d;
+                                found = true;
+                                is_new = true;
+                            }
                         }
+                        hits &= hits - 1;
                     }
-                    q = self.prev[qu];
                 }
             }
 
             if !found {
-                let cur = self.text[p];
+                let cur = text[p];
                 lit_hist[cur as usize] += 1;
-                let ref_b = if rep <= p { self.text[p - rep] } else { 0 };
+                let ref_b = if rep <= p { text[p - rep] } else { 0 };
                 sub_hist[cur.wrapping_sub(ref_b) as usize] += 1;
                 lit_cnt += 1;
                 run += 1;
                 if p + 4 <= p1 {
-                    let h = Self::hash4(load_u32_le(&self.text, p), Self::TRIED_BITS);
-                    let prev_th = self.try_head[h];
-                    self.try_prev[p - p0] = if (prev_th >> 32) == try_id {
-                        prev_th as u32
+                    try_prev[p - p0] = if (prev_th_saved >> 16) == try_id {
+                        prev_th_saved as u16
                     } else {
-                        Self::NIL
+                        Self::NIL_TRY
                     };
-                    self.try_head[h] = (try_id << 32) | (p as u64);
+                    try_head[h_try_saved] = (try_id << 16) | u32::from(entry_try_saved);
                 }
                 p += 1;
                 continue;
@@ -760,20 +857,22 @@ impl StrideProposer {
             }
             run = 0;
             if is_new {
-                bits += Self::DIS_BITS + self.log2_of[best_dis];
+                bits += Self::DIS_BITS + log2_of[best_dis];
                 rep = best_dis;
             }
             for k in 0..best_len {
                 let pk = p + k;
                 if pk + 4 <= p1 {
-                    let h = Self::hash4(load_u32_le(&self.text, pk), Self::TRIED_BITS);
-                    let prev_th = self.try_head[h];
-                    self.try_prev[pk - p0] = if (prev_th >> 32) == try_id {
-                        prev_th as u32
+                    let vh = Self::hash_mix(load_u32_le(text, pk));
+                    let h = (vh >> (32 - Self::TRIED_BITS)) as usize;
+                    let ent = Self::try_tag_of(vh) | ((pk - p0) as u16);
+                    let prev_th = try_head[h];
+                    try_prev[pk - p0] = if (prev_th >> 16) == try_id {
+                        prev_th as u16
                     } else {
-                        Self::NIL
+                        Self::NIL_TRY
                     };
-                    self.try_head[h] = (try_id << 32) | (pk as u64);
+                    try_head[h] = (try_id << 16) | u32::from(ent);
                 }
             }
             p += best_len;
@@ -790,11 +889,15 @@ impl StrideProposer {
     }
 
     fn fill_cell(&mut self, src: &[u8], bs: usize, p0: usize, p1: usize, stride: usize) {
+        let len = p1 - p0;
+        let dst = &mut self.text[p0..p1];
+        let cur = &src[bs + p0..bs + p1];
         if stride == 0 {
-            self.text[p0..p1].copy_from_slice(&src[bs + p0..bs + p1]);
+            dst.copy_from_slice(cur);
         } else {
-            for i in p0..p1 {
-                self.text[i] = src[bs + i].wrapping_sub(src[bs + i - stride]);
+            let prev = &src[bs + p0 - stride..bs + p1 - stride];
+            for i in 0..len {
+                dst[i] = cur[i].wrapping_sub(prev[i]);
             }
         }
     }
@@ -806,14 +909,22 @@ impl StrideProposer {
         self.entropy_bits(&hist, len) / f64::from(len)
     }
 
-    fn propose(&mut self, src: &[u8], bs: usize, be: usize, out: &mut Vec<u8>) -> bool {
+    #[inline(always)]
+    fn propose<KRN: OptimalKernel>(
+        &mut self,
+        kernel: &KRN,
+        src: &[u8],
+        bs: usize,
+        be: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
         crate::zone!("entropy.encode.propose");
         let first_cell = bs / CELL_SIZE;
         let last_cell = (be - 1) / CELL_SIZE;
         let cell_cnt = last_cell - first_cell + 1;
         out.clear();
         out.resize(cell_cnt, 0);
-        self.head.fill(Self::NIL);
+        self.decided_len.fill(0);
         self.rep_dis = MIN_DIS as u32;
 
         let mut any = false;
@@ -850,13 +961,13 @@ impl StrideProposer {
             if worth_cnt != 0 {
                 self.fill_cell(src, bs, p0, p1, 0);
                 let mut end_rep = 0u32;
-                let plain_bits = self.estimate(p0, p1, 1e300, &mut end_rep);
+                let plain_bits = self.estimate(kernel, p0, p1, 1e300, &mut end_rep);
                 best_rep = end_rep;
 
                 let mut best_bits = plain_bits * (1.0 - Self::GAIN);
                 for &stride in &worth[..worth_cnt] {
                     self.fill_cell(src, bs, p0, p1, stride as usize);
-                    let bits = self.estimate(p0, p1, best_bits, &mut end_rep);
+                    let bits = self.estimate(kernel, p0, p1, best_bits, &mut end_rep);
                     if bits < best_bits {
                         best_bits = bits;
                         best_stride = stride;
@@ -866,11 +977,20 @@ impl StrideProposer {
             }
 
             self.fill_cell(src, bs, p0, p1, best_stride as usize);
+            let text = &self.text[..p1];
+            let decided_len = &mut self.decided_len[..1usize << Self::DECIDED_BITS];
+            let decided_rows = &mut self.decided_rows[..1usize << Self::DECIDED_BITS];
             let mut p = p0;
             while p + 4 <= p1 {
-                let h = Self::hash4(load_u32_le(&self.text, p), Self::DECIDED_BITS);
-                self.prev[p] = self.head[h];
-                self.head[h] = p as u32;
+                let vh = Self::hash_mix(load_u32_le(text, p));
+                let h = (vh >> (32 - Self::DECIDED_BITS)) as usize;
+                let ent = Self::tag_of(vh) | (p as u32);
+                let dlen = decided_len[h] as usize;
+                let row = &mut decided_rows[h].0;
+                let keep = dlen.min(Self::DEPTH as usize - 1);
+                row.copy_within(0..keep, 1);
+                row[0] = ent;
+                decided_len[h] = (keep + 1) as u8;
                 p += 1;
             }
             self.rep_dis = best_rep;
@@ -1510,10 +1630,11 @@ fn prices_from_streams(p: &OptStreams, same_block: bool, prices: &mut OptPriceTa
 }
 
 /// Kernel policy for Level 13 (`entropy_optimal`), combining 32-byte LCP with
-/// 8-lane `addltmask8` and `eqmask8` for the DP parser.
+/// 8-lane `addltmask8`, `eqmask8`, and `masked_eqmask8` for the DP parser and stride proposer.
 trait OptimalKernel: LcpKernel {
     fn addltmask8(&self, a: &[u32; 8], add: u32, b: &[u32; 8]) -> u32;
     fn eqmask8(&self, row: &[u32; 8], val: u32) -> u32;
+    fn masked_eqmask8(&self, row: &[u32; 8], mask: u32, val: u32) -> u32;
 }
 
 impl OptimalKernel for ScalarLcp {
@@ -1542,6 +1663,19 @@ impl OptimalKernel for ScalarLcp {
         }
         mask
     }
+
+    #[inline(always)]
+    fn masked_eqmask8(&self, row: &[u32; 8], mask: u32, val: u32) -> u32 {
+        let mut out = 0u32;
+        let mut j = 0usize;
+        while j < 8 {
+            if (row[j] & mask) == val {
+                out |= 1u32 << j;
+            }
+            j += 1;
+        }
+        out
+    }
 }
 
 #[cfg(feature = "simd")]
@@ -1562,6 +1696,15 @@ impl<S: fearless_simd::Simd> OptimalKernel for crate::light::encode::SimdLcp<S> 
         use fearless_simd::{prelude::*, u32x8};
         let simd = self.0;
         u32x8::from_slice(simd, row)
+            .simd_eq(u32x8::splat(simd, val))
+            .to_bitmask() as u32
+    }
+
+    #[inline(always)]
+    fn masked_eqmask8(&self, row: &[u32; 8], mask: u32, val: u32) -> u32 {
+        use fearless_simd::{prelude::*, u32x8};
+        let simd = self.0;
+        (u32x8::from_slice(simd, row) & u32x8::splat(simd, mask))
             .simd_eq(u32x8::splat(simd, val))
             .to_bitmask() as u32
     }
@@ -1596,6 +1739,182 @@ const fn run_of(l: u32) -> u32 {
     }
 }
 
+struct OptDp<'a> {
+    key: [&'a mut [u32]; MAX_ARRIVALS],
+    rep: [&'a mut [u32]; MAX_ARRIVALS],
+    cost: [&'a mut [u32]; MAX_ARRIVALS],
+    link: [&'a mut [u32]; MAX_ARRIVALS],
+}
+
+impl<'a> OptDp<'a> {
+    fn from_lanes(lanes: &'a mut [u32], stride: usize, fill_len: usize) -> Self {
+        let (k0, r) = lanes.split_at_mut(stride);
+        let (k1, r) = r.split_at_mut(stride);
+        let (k2, r) = r.split_at_mut(stride);
+        let (r0, r) = r.split_at_mut(stride);
+        let (r1, r) = r.split_at_mut(stride);
+        let (r2, r) = r.split_at_mut(stride);
+        let (c0, r) = r.split_at_mut(stride);
+        let (c1, r) = r.split_at_mut(stride);
+        let (c2, r) = r.split_at_mut(stride);
+        let (l0, r) = r.split_at_mut(stride);
+        let (l1, r) = r.split_at_mut(stride);
+        let (l2, _) = r.split_at_mut(stride);
+        Self {
+            key: [&mut k0[..fill_len], &mut k1[..fill_len], &mut k2[..fill_len]],
+            rep: [&mut r0[..fill_len], &mut r1[..fill_len], &mut r2[..fill_len]],
+            cost: [&mut c0[..fill_len], &mut c1[..fill_len], &mut c2[..fill_len]],
+            link: [&mut l0[..fill_len], &mut l1[..fill_len], &mut l2[..fill_len]],
+        }
+    }
+
+    #[inline(always)]
+    fn rival<const K: usize>(&self, q: usize, new_rep: u32) -> usize {
+        if K == 1 {
+            return 0;
+        }
+        debug_assert_eq!(K, 3);
+        let k0 = self.key[0][q];
+        let k1 = self.key[1][q];
+        let k2 = self.key[2][q];
+        let mut j = usize::from(k1 > k0);
+        let kj = if k1 > k0 { k1 } else { k0 };
+        if k2 > kj {
+            j = 2;
+        }
+        if self.rep[2][q] == new_rep {
+            j = 2;
+        }
+        if self.rep[1][q] == new_rep {
+            j = 1;
+        }
+        if self.rep[0][q] == new_rep {
+            j = 0;
+        }
+        j
+    }
+
+    #[inline(always)]
+    fn offer<const K: usize>(
+        &mut self,
+        q: usize,
+        new_key: u32,
+        new_cost: u32,
+        new_rep: u32,
+        new_link: u32,
+    ) {
+        let j = self.rival::<K>(q, new_rep);
+        if K == 1 {
+            let old_k = self.key[0][q];
+            let win = new_key < old_k;
+            self.key[0][q] = if win { new_key } else { old_k };
+            self.rep[0][q] = if win { new_rep } else { self.rep[0][q] };
+            self.cost[0][q] = if win { new_cost } else { self.cost[0][q] };
+            self.link[0][q] = if win { new_link } else { self.link[0][q] };
+        } else {
+            let (ks, rs, cs, ls) = match j {
+                0 => (
+                    &mut self.key[0][q],
+                    &mut self.rep[0][q],
+                    &mut self.cost[0][q],
+                    &mut self.link[0][q],
+                ),
+                1 => (
+                    &mut self.key[1][q],
+                    &mut self.rep[1][q],
+                    &mut self.cost[1][q],
+                    &mut self.link[1][q],
+                ),
+                _ => (
+                    &mut self.key[2][q],
+                    &mut self.rep[2][q],
+                    &mut self.cost[2][q],
+                    &mut self.link[2][q],
+                ),
+            };
+            let win = new_key < *ks;
+            *ks = if win { new_key } else { *ks };
+            *rs = if win { new_rep } else { *rs };
+            *cs = if win { new_cost } else { *cs };
+            *ls = if win { new_link } else { *ls };
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn relax<const K: usize, KRN: OptimalKernel>(
+        &mut self,
+        prices: &OptPriceTable,
+        kernel: &KRN,
+        i: usize,
+        from: u32,
+        from_cost: u32,
+        run: u32,
+        kind: u32,
+        dis: u32,
+        lo: u32,
+        hi: u32,
+        dis_price: u32,
+    ) {
+        if lo > hi {
+            return;
+        }
+        let base = from_cost + dis_price;
+        let tag = make_link(0, kind, from);
+        let each_end = hi.min(ALL_LENS);
+
+        if (run as usize) <= RUN_TAB {
+            let cls = class_of(kind);
+            let price_row = &prices.carry_price[cls][run as usize];
+            let mut len = lo;
+            while len <= each_end {
+                let q = i + len as usize;
+                let price_chunk: &[u32; 8] = price_row[len as usize..len as usize + 8]
+                    .try_into()
+                    .unwrap();
+                let mut has_rep = 0u32;
+                let mut beats_rep = 0u32;
+                let mut beats_any = 0u32;
+                for k in 0..K {
+                    let key_chunk: &[u32; 8] = (&self.key[k][q..q + 8]).try_into().unwrap();
+                    let rep_chunk: &[u32; 8] = (&self.rep[k][q..q + 8]).try_into().unwrap();
+                    let lower = kernel.addltmask8(price_chunk, base, key_chunk);
+                    let same = kernel.eqmask8(rep_chunk, dis);
+                    has_rep |= same;
+                    beats_rep |= same & lower;
+                    beats_any |= lower;
+                }
+                let mut win = beats_rep | (beats_any & !has_rep);
+                if each_end - len < 7 {
+                    win &= (2u32 << (each_end - len)) - 1;
+                }
+                while win != 0 {
+                    let l = len + win.trailing_zeros();
+                    let ql = i + l as usize;
+                    let j = self.rival::<K>(ql, dis);
+                    let c = base + price_row[l as usize];
+                    self.key[j][ql] = c;
+                    self.cost[j][ql] = c;
+                    self.rep[j][ql] = dis;
+                    self.link[j][ql] = l | tag;
+                    win &= win - 1;
+                }
+                len += 8;
+            }
+        } else {
+            for len in lo..=each_end {
+                let c = base + prices.token_price(kind, len, run);
+                self.offer::<K>(i + len as usize, c, c, dis, len | tag);
+            }
+        }
+
+        if hi > ALL_LENS {
+            let c = base + prices.token_price(kind, hi, run);
+            self.offer::<K>(i + hi as usize, c, c, dis, hi | tag);
+        }
+    }
+}
+
 /// Reusable workspace for Level 13 (`entropy_optimal`), retained lazily inside
 /// [`EntropyEncodeScratch`].
 #[derive(Debug)]
@@ -1623,10 +1942,8 @@ pub(crate) struct OptimalScratch {
     local_finder: TreeFinder,
     local_matches: MatchLists,
     delta_matches: MatchLists,
-    key: [Vec<u32>; MAX_ARRIVALS],
-    rep: [Vec<u32>; MAX_ARRIVALS],
-    cost: [Vec<u32>; MAX_ARRIVALS],
-    link: [Vec<u32>; MAX_ARRIVALS],
+    lanes: Vec<u32>,
+    lane_stride: usize,
     wbuf: Vec<u8>,
 }
 
@@ -1656,10 +1973,8 @@ impl Default for OptimalScratch {
             local_finder: TreeFinder::default(),
             local_matches: MatchLists::default(),
             delta_matches: MatchLists::default(),
-            key: core::array::from_fn(|_| Vec::new()),
-            rep: core::array::from_fn(|_| Vec::new()),
-            cost: core::array::from_fn(|_| Vec::new()),
-            link: core::array::from_fn(|_| Vec::new()),
+            lanes: Vec::new(),
+            lane_stride: 0,
             wbuf: Vec::new(),
         }
     }
@@ -1677,15 +1992,13 @@ impl OptimalScratch {
         self.tokens.clear();
         self.proposer.prepare(max_block);
 
-        let lane_size = max_block + 1 + LANE_PAD;
-        for j in 0..MAX_ARRIVALS {
-            if self.key[j].len() < lane_size {
-                self.key[j].resize(lane_size, EMPTY_KEY);
-                self.rep[j].resize(lane_size, 0);
-                self.cost[j].resize(lane_size, 0);
-                self.link[j].resize(lane_size, 0);
-            }
+        let lane_stride = max_block + 1 + LANE_PAD + LANE_STAGGER;
+        let lanes_need = 4 * MAX_ARRIVALS * lane_stride;
+        if self.lanes.len() < lanes_need {
+            self.lanes.resize(lanes_need, 0);
         }
+        self.lane_stride = lane_stride;
+
         self.kept_idx = [0, 1];
         self.first_parse_idx = [2, 3];
         self.spare_idx = 4;
@@ -1711,113 +2024,6 @@ impl OptimalScratch {
     }
 
     #[inline(always)]
-    fn rival<const K: usize>(&self, q: usize, new_rep: u32) -> usize {
-        let mut j = 0usize;
-        for k in 1..K {
-            if self.key[k][q] > self.key[j][q] {
-                j = k;
-            }
-        }
-        for k in (0..K).rev() {
-            if self.rep[k][q] == new_rep {
-                j = k;
-            }
-        }
-        j
-    }
-
-    #[inline(always)]
-    fn offer<const K: usize>(
-        &mut self,
-        q: usize,
-        new_key: u32,
-        new_cost: u32,
-        new_rep: u32,
-        new_link: u32,
-    ) {
-        let j = self.rival::<K>(q, new_rep);
-        if new_key < self.key[j][q] {
-            self.key[j][q] = new_key;
-            self.rep[j][q] = new_rep;
-            self.cost[j][q] = new_cost;
-            self.link[j][q] = new_link;
-        }
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn relax<const K: usize, KRN: OptimalKernel>(
-        &mut self,
-        kernel: &KRN,
-        i: usize,
-        from: u32,
-        from_cost: u32,
-        run: u32,
-        kind: u32,
-        dis: u32,
-        lo: u32,
-        hi: u32,
-        dis_price: u32,
-    ) {
-        if lo > hi {
-            return;
-        }
-        let base = from_cost + dis_price;
-        let tag = make_link(0, kind, from);
-        let each_end = hi.min(ALL_LENS);
-
-        if (run as usize) <= RUN_TAB {
-            let cls = class_of(kind);
-            let mut len = lo;
-            while len <= each_end {
-                let q = i + len as usize;
-                let price_chunk: &[u32; 8] = self.prices.carry_price[cls][run as usize]
-                    [len as usize..len as usize + 8]
-                    .try_into()
-                    .unwrap();
-                let mut has_rep = 0u32;
-                let mut beats_rep = 0u32;
-                let mut beats_any = 0u32;
-                for k in 0..K {
-                    let key_chunk: &[u32; 8] = (&self.key[k][q..q + 8]).try_into().unwrap();
-                    let rep_chunk: &[u32; 8] = (&self.rep[k][q..q + 8]).try_into().unwrap();
-                    let lower = kernel.addltmask8(price_chunk, base, key_chunk);
-                    let same = kernel.eqmask8(rep_chunk, dis);
-                    has_rep |= same;
-                    beats_rep |= same & lower;
-                    beats_any |= lower;
-                }
-                let mut win = beats_rep | (beats_any & !has_rep);
-                if each_end - len < 7 {
-                    win &= (2u32 << (each_end - len)) - 1;
-                }
-                while win != 0 {
-                    let l = len + win.trailing_zeros();
-                    let ql = i + l as usize;
-                    let j = self.rival::<K>(ql, dis);
-                    let c = base + self.prices.carry_price[cls][run as usize][l as usize];
-                    self.key[j][ql] = c;
-                    self.cost[j][ql] = c;
-                    self.rep[j][ql] = dis;
-                    self.link[j][ql] = l | tag;
-                    win &= win - 1;
-                }
-                len += 8;
-            }
-        } else {
-            for len in lo..=each_end {
-                let c = base + self.prices.token_price(kind, len, run);
-                self.offer::<K>(i + len as usize, c, c, dis, len | tag);
-            }
-        }
-
-        if hi > ALL_LENS {
-            let c = base + self.prices.token_price(kind, hi, run);
-            self.offer::<K>(i + hi as usize, c, c, dis, hi | tag);
-        }
-    }
-
-    #[inline(always)]
     fn parse<const K: usize, KRN: OptimalKernel>(
         &mut self,
         kernel: &KRN,
@@ -1829,15 +2035,24 @@ impl OptimalScratch {
     ) {
         crate::zone!("entropy.encode.parse");
         let fill_len = len + 1 + LANE_PAD;
+        let mut dp = OptDp::from_lanes(&mut self.lanes, self.lane_stride, fill_len);
         for j in 0..K {
-            self.key[j][..fill_len].fill(EMPTY_KEY);
-            self.rep[j][..fill_len].fill(0);
+            dp.key[j].fill(EMPTY_KEY);
+            dp.rep[j].fill(0);
         }
-        self.key[0][0] = 0;
-        self.cost[0][0] = 0;
-        self.rep[0][0] = start_rep;
-        self.link[0][0] = make_link(0, LINK_LIT, 0);
+        dp.key[0][0] = 0;
+        dp.cost[0][0] = 0;
+        dp.rep[0][0] = start_rep;
+        dp.link[0][0] = make_link(0, LINK_LIT, 0);
 
+        let prices = self.prices.as_ref();
+        let ml = if use_delta_matches {
+            &self.delta_matches
+        } else {
+            &self.plain_matches
+        };
+        let ml_first = &ml.first[..=len];
+        let ml_all = ml.all.as_slice();
         let mut skip_until = 0usize;
 
         for i in 0..len {
@@ -1846,16 +2061,12 @@ impl OptimalScratch {
             }
             let at = block_start + i;
             let max_len = (len - i) as u32;
-            let (m_start, m_end, last_match) = {
-                let ml = if use_delta_matches {
-                    &self.delta_matches
-                } else {
-                    &self.plain_matches
-                };
-                let s = ml.first[i] as usize;
-                let e = ml.first[i + 1] as usize;
-                let last = if e > s { Some(ml.all[e - 1]) } else { None };
-                (s, e, last)
+            let m_start = ml_first[i] as usize;
+            let m_end = ml_first[i + 1] as usize;
+            let last_match = if m_end > m_start {
+                Some(ml_all[m_end - 1])
+            } else {
+                None
             };
 
             let mut a_rep = [0u32; MAX_ARRIVALS];
@@ -1863,9 +2074,9 @@ impl OptimalScratch {
             let mut a_run = [0u32; MAX_ARRIVALS];
             let mut rep_len = [0u32; MAX_ARRIVALS];
             for j in 0..K {
-                a_rep[j] = self.rep[j][i];
-                a_cost[j] = self.cost[j][i];
-                a_run[j] = run_of(self.link[j][i]);
+                a_rep[j] = dp.rep[j][i];
+                a_cost[j] = dp.cost[j][i];
+                a_run[j] = run_of(dp.link[j][i]);
             }
             let mut cnt = 1usize;
             while cnt < K && a_rep[cnt] != 0 {
@@ -1873,25 +2084,45 @@ impl OptimalScratch {
             }
             let mut best = 0usize;
             let mut longest = last_match.map_or(0, |m| m.len.min(max_len));
-            for j in 0..cnt {
-                if self.key[j][i] < self.key[best][i] {
-                    best = j;
+            if at + 32 <= buf.len() {
+                let head = kernel.load_query(buf[at..at + 32].try_into().unwrap());
+                for j in 0..cnt {
+                    if dp.key[j][i] < dp.key[best][i] {
+                        best = j;
+                    }
+                    let rl = mlen_loaded(
+                        kernel,
+                        buf,
+                        at,
+                        at - a_rep[j] as usize,
+                        head,
+                        max_len as usize,
+                    ) as u32;
+                    rep_len[j] = rl;
+                    longest = longest.max(rl);
                 }
-                let rl = lcp_bounded(
-                    kernel,
-                    &buf[at..],
-                    &buf[at - a_rep[j] as usize..],
-                    max_len as usize,
-                ) as u32;
-                rep_len[j] = rl;
-                longest = longest.max(rl);
+            } else {
+                for j in 0..cnt {
+                    if dp.key[j][i] < dp.key[best][i] {
+                        best = j;
+                    }
+                    let rl = lcp_bounded(
+                        kernel,
+                        &buf[at..],
+                        &buf[at - a_rep[j] as usize..],
+                        max_len as usize,
+                    ) as u32;
+                    rep_len[j] = rl;
+                    longest = longest.max(rl);
+                }
             }
 
             if longest >= NICE_LEN {
                 let mut shortest = longest;
                 for j in 0..cnt {
                     if rep_len[j] >= NICE_LEN {
-                        self.relax::<K, KRN>(
+                        dp.relax::<K, KRN>(
+                            prices,
                             kernel,
                             i,
                             j as u32,
@@ -1911,8 +2142,9 @@ impl OptimalScratch {
                     let dis = m.dis;
                     if l >= NICE_LEN && dis != a_rep[best] {
                         let kind = kind_of(dis);
-                        let off_p = self.prices.offset_price(kind, dis);
-                        self.relax::<K, KRN>(
+                        let off_p = prices.offset_price(kind, dis);
+                        dp.relax::<K, KRN>(
+                            prices,
                             kernel,
                             i,
                             best as u32,
@@ -1932,21 +2164,23 @@ impl OptimalScratch {
             }
 
             // A literal from every arrival.
+            let cur_byte = buf[at];
             for j in 0..cnt {
-                let byte = if self.prices.sub {
-                    buf[at].wrapping_sub(buf[at - a_rep[j] as usize])
+                let byte = if prices.sub {
+                    cur_byte.wrapping_sub(buf[at - a_rep[j] as usize])
                 } else {
-                    buf[at]
+                    cur_byte
                 };
-                let c = a_cost[j] + self.prices.lit[byte as usize];
+                let c = a_cost[j] + prices.lit[byte as usize];
                 let run = a_run[j] + 1;
-                let k_val = c + self.prices.run_extra_price(run);
-                self.offer::<K>(i + 1, k_val, c, a_rep[j], make_link(run, LINK_LIT, j as u32));
+                let k_val = c + prices.run_extra_price(run);
+                dp.offer::<K>(i + 1, k_val, c, a_rep[j], make_link(run, LINK_LIT, j as u32));
             }
 
             // A repeat match from every arrival.
             for j in 0..cnt {
-                self.relax::<K, KRN>(
+                dp.relax::<K, KRN>(
+                    prices,
                     kernel,
                     i,
                     j as u32,
@@ -1962,12 +2196,7 @@ impl OptimalScratch {
 
             // New distances from the best arrival only.
             let mut reached = 0u32;
-            for idx in m_start..m_end {
-                let m = if use_delta_matches {
-                    self.delta_matches.all[idx]
-                } else {
-                    self.plain_matches.all[idx]
-                };
+            for &m in &ml_all[m_start..m_end] {
                 let l = m.len.min(max_len);
                 let dis = m.dis;
                 if l <= reached {
@@ -1979,8 +2208,9 @@ impl OptimalScratch {
                     continue;
                 }
                 let kind = kind_of(dis);
-                let off_p = self.prices.offset_price(kind, dis);
-                self.relax::<K, KRN>(
+                let off_p = prices.offset_price(kind, dis);
+                dp.relax::<K, KRN>(
+                    prices,
                     kernel,
                     i,
                     best as u32,
@@ -1999,10 +2229,10 @@ impl OptimalScratch {
         let mut j = 0usize;
         let mut end_cost = u32::MAX;
         for k in 0..K {
-            if self.rep[k][len] == 0 {
+            if dp.rep[k][len] == 0 {
                 break;
             }
-            let c = self.cost[k][len] + self.prices.lit_cmds_price(run_of(self.link[k][len]));
+            let c = dp.cost[k][len] + prices.lit_cmds_price(run_of(dp.link[k][len]));
             if c < end_cost {
                 end_cost = c;
                 j = k;
@@ -2019,7 +2249,7 @@ impl OptimalScratch {
         });
         let mut i = len;
         while i > 0 {
-            let l = self.link[j][i];
+            let l = dp.link[j][i];
             if link_kind(l) == LINK_LIT {
                 self.tokens.last_mut().unwrap().lits += 1;
                 i -= 1;
@@ -2028,7 +2258,7 @@ impl OptimalScratch {
                 self.tokens.push(Token {
                     lits: 0,
                     len: mlen,
-                    dist: self.rep[j][i],
+                    dist: dp.rep[j][i],
                     kind: link_kind(l) as u8,
                 });
                 i -= mlen as usize;
@@ -2331,7 +2561,7 @@ impl OptimalScratch {
     ) -> usize {
         crate::zone!("entropy.encode.block");
         let len = be - bs;
-        let delta_proposed = self.proposer.propose(src, bs, be, &mut self.strides);
+        let delta_proposed = self.proposer.propose(kernel, src, bs, be, &mut self.strides);
         self.plain_finder
             .find_block(src, bs as u32, be as u32, &mut self.plain_matches);
         if delta_proposed {
