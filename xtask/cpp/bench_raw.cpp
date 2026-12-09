@@ -92,6 +92,26 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    bool has_ref_match = false;
+    bool matches_reference = false;
+    if (encode) {
+        std::ifstream ref_f(argv[2], std::ios::binary | std::ios::ate);
+        if (ref_f) {
+            const auto ref_sz = ref_f.tellg();
+            if (ref_sz >= 0) {
+                std::vector<uint8_t> ref_raw(static_cast<size_t>(ref_sz));
+                ref_f.seekg(0);
+                if (ref_sz == 0 || ref_f.read(reinterpret_cast<char*>(ref_raw.data()), ref_sz)) {
+                    has_ref_match = true;
+                    matches_reference =
+                        (compressed_bytes == ref_raw.size()) &&
+                        (compressed_bytes == 0 ||
+                         std::memcmp(raw.data(), ref_raw.data(), static_cast<size_t>(compressed_bytes)) == 0);
+                }
+            }
+        }
+    }
+
     const auto run_once = [&] {
         return encode ? (compress() ^ compressed_bytes) : (decompress() ^ n);
     };
@@ -152,8 +172,12 @@ int main(int argc, char** argv) {
     const double median_mb_s =
         plain.empty() ? 0.0 : (static_cast<double>(plain.size()) / static_cast<double>(median_ns)) * 1000.0;
 
-    std::printf("{\"impl_name\":\"%s\",\"plain_bytes\":%zu,\"compressed_bytes\":%zu,\"reps_per_pass\":%zu,\"pass_ns\":[",
-                impl_name, plain.size(), static_cast<size_t>(compressed_bytes), reps);
+    std::printf("{\"impl_name\":\"%s\",\"plain_bytes\":%zu,\"compressed_bytes\":%zu",
+                impl_name, plain.size(), static_cast<size_t>(compressed_bytes));
+    if (has_ref_match) {
+        std::printf(",\"matches_reference\":%s", matches_reference ? "true" : "false");
+    }
+    std::printf(",\"reps_per_pass\":%zu,\"pass_ns\":[", reps);
     for (size_t i = 0; i < pass_ns.size(); ++i) {
         std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(pass_ns[i]));
     }

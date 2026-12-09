@@ -115,6 +115,8 @@ struct BenchRawResult {
     impl_name: &'static str,
     plain_bytes: usize,
     compressed_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matches_reference: Option<bool>,
     reps_per_pass: usize,
     pass_ns: Vec<u64>,
     median_ns: u64,
@@ -500,16 +502,24 @@ fn cmd_bench_raw(
             &mut vec![0; plain.len()],
             &mut Decoder::new(),
         )?;
-        return time_bench_raw(plain.len(), written, passes, min_pass_ms, || {
-            encode_into(black_box(&plain), black_box(&mut compressed), cfg).map_err(Into::into)
-        });
+        let matches_reference = fs::read(raw_path)
+            .ok()
+            .map(|ref_raw| written == ref_raw.len() && compressed[..written] == ref_raw[..]);
+        return time_bench_raw(
+            plain.len(),
+            written,
+            matches_reference,
+            passes,
+            min_pass_ms,
+            || encode_into(black_box(&plain), black_box(&mut compressed), cfg).map_err(Into::into),
+        );
     }
 
     let raw = fs::read(raw_path)?;
     let mut dst = vec![0xA5; plain.len()];
     let mut decoder = Decoder::new();
     verify_bench_plain(&raw, &plain, &mut dst, &mut decoder)?;
-    time_bench_raw(plain.len(), raw.len(), passes, min_pass_ms, || {
+    time_bench_raw(plain.len(), raw.len(), None, passes, min_pass_ms, || {
         decoder.decode_into(black_box(&raw), black_box(&mut dst)).map_err(Into::into)
     })
 }
@@ -537,6 +547,7 @@ fn verify_bench_plain(raw: &[u8], plain: &[u8], dst: &mut [u8], decoder: &mut De
 fn time_bench_raw(
     plain_bytes: usize,
     compressed_bytes: usize,
+    matches_reference: Option<bool>,
     passes: usize,
     min_pass_ms: u64,
     mut run_once: impl FnMut() -> io::Result<usize>,
@@ -588,6 +599,7 @@ fn time_bench_raw(
         impl_name,
         plain_bytes,
         compressed_bytes,
+        matches_reference,
         reps_per_pass: reps,
         pass_ns,
         median_ns,

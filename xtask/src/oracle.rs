@@ -62,6 +62,8 @@ struct BenchRawOutput {
     impl_name: String,
     plain_bytes: usize,
     compressed_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    matches_reference: Option<bool>,
     reps_per_pass: usize,
     pass_ns: Vec<u64>,
     median_ns: u64,
@@ -85,6 +87,15 @@ impl ImplKind {
             Self::CppAsmOff => "cpp-asm-off",
             Self::RustScalar => "rust-scalar",
             Self::RustSimd => "rust-simd",
+        }
+    }
+
+    const fn display_name(self) -> &'static str {
+        match self {
+            Self::CppAsmOn => "C++ ASM=ON",
+            Self::CppAsmOff => "C++ ASM=OFF",
+            Self::RustScalar => "Rust Scalar",
+            Self::RustSimd => "Rust SIMD",
         }
     }
 
@@ -661,6 +672,11 @@ fn combine_bench_outputs(fwd: BenchRawOutput, rev: BenchRawOutput) -> Result<Ben
         "cannot combine mismatched stream sizes for {}",
         fwd.impl_name
     );
+    ensure!(
+        fwd.matches_reference == rev.matches_reference,
+        "cannot combine mismatched reference-identity results for {}",
+        fwd.impl_name
+    );
     let mut pass_ns = Vec::with_capacity(fwd.pass_ns.len() + rev.pass_ns.len());
     pass_ns.extend_from_slice(&fwd.pass_ns);
     pass_ns.extend_from_slice(&rev.pass_ns);
@@ -679,6 +695,7 @@ fn combine_bench_outputs(fwd: BenchRawOutput, rev: BenchRawOutput) -> Result<Ben
         impl_name: fwd.impl_name,
         plain_bytes: fwd.plain_bytes,
         compressed_bytes: fwd.compressed_bytes,
+        matches_reference: fwd.matches_reference,
         reps_per_pass: fwd.reps_per_pass.min(rev.reps_per_pass),
         pass_ns,
         median_ns,
@@ -1040,11 +1057,18 @@ mod tests {
     #[test]
     fn palindrome_order_is_symmetric() {
         assert_eq!(
-            palindrome_order(&[ImplKind::CppAsmOn, ImplKind::CppAsmOff, ImplKind::RustScalar]),
+            palindrome_order(&[
+                ImplKind::CppAsmOn,
+                ImplKind::CppAsmOff,
+                ImplKind::RustScalar,
+                ImplKind::RustSimd,
+            ]),
             vec![
                 ImplKind::CppAsmOn,
                 ImplKind::CppAsmOff,
                 ImplKind::RustScalar,
+                ImplKind::RustSimd,
+                ImplKind::RustSimd,
                 ImplKind::RustScalar,
                 ImplKind::CppAsmOff,
                 ImplKind::CppAsmOn,
@@ -1055,9 +1079,10 @@ mod tests {
     #[test]
     fn combine_bench_outputs_merges_and_recomputes_stats() {
         let fwd = BenchRawOutput {
-            impl_name: "rust-scalar".into(),
+            impl_name: "rust-simd".into(),
             plain_bytes: 1_000_000,
             compressed_bytes: 250_000,
+            matches_reference: Some(true),
             reps_per_pass: 100,
             pass_ns: vec![200_000, 210_000, 220_000],
             median_ns: 210_000,
@@ -1066,9 +1091,10 @@ mod tests {
             median_mb_s: 0.0,
         };
         let rev = BenchRawOutput {
-            impl_name: "rust-scalar".into(),
+            impl_name: "rust-simd".into(),
             plain_bytes: 1_000_000,
             compressed_bytes: 250_000,
+            matches_reference: Some(true),
             reps_per_pass: 90,
             pass_ns: vec![230_000, 190_000, 240_000],
             median_ns: 230_000,
@@ -1079,6 +1105,7 @@ mod tests {
         let merged = combine_bench_outputs(fwd, rev).unwrap();
         assert_eq!(merged.pass_ns.len(), 6);
         assert_eq!(merged.reps_per_pass, 90);
+        assert_eq!(merged.matches_reference, Some(true));
         assert_eq!(merged.min_ns, 190_000);
         assert_eq!(merged.max_ns, 240_000);
         // Sorted: [190k, 200k, 210k, 220k, 230k, 240k] -> median = (210k + 220k) / 2 = 215k
@@ -1093,6 +1120,7 @@ mod tests {
             impl_name: "cpp-asm-on".into(),
             plain_bytes: 0,
             compressed_bytes: 8,
+            matches_reference: None,
             reps_per_pass: 1000,
             pass_ns: vec![5],
             median_ns: 5,
@@ -1103,6 +1131,7 @@ mod tests {
         let merged = combine_bench_outputs(leg.clone(), leg).unwrap();
         assert_eq!(merged.median_mb_s, 0.0);
         assert_eq!(merged.pass_ns, vec![5, 5]);
+        assert_eq!(merged.matches_reference, None);
     }
 
     #[test]

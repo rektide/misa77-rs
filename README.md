@@ -213,13 +213,14 @@ cargo xtask bench --simd -- decode/upstream/rep1m/l3/decode
 ### Silesia Comparison Report
 
 ```sh
-cargo xtask comparison-report                                 # all 12 Silesia files, L1–L6 & L11–L13
-cargo xtask comparison-report --quick --levels 3              # dickens and sao
+cargo xtask comparison-report                                 # all 12 Silesia files, L1–L6 & L11–L13 (all 4 impls)
+cargo xtask comparison-report --quick --levels 3,6,11         # dickens and sao across Light, Heavy, and Entropy
 cargo xtask comparison-report --files xml,sao --levels 3,6 --core 2
+cargo xtask comparison-report --quick --levels 3 --no-simd    # skip Rust SIMD (C++ ASM=ON/OFF + Rust scalar only)
 cargo xtask comparison-report --quick --levels 3 --before /path/to/run-directory
 ```
 
-Downloads the pinned Silesia ZIP (checking SHA-256; supply `--corpus /path/to/silesia.zip` offline), builds the pinned upstream C++ reference at `8abad1d` (point `--ref-dir` or `MISA77_REF_DIR` to a local checkout), and writes `report.md`, `report.tsv`, and `report.json` under `target/comparison-report/runs/`. *(Extending `comparison-report` to also cover Rust L11–13 encode and `--simd` is tracked in `m77r-bench-silesia-simd`.)*
+Downloads the pinned Silesia ZIP (checking SHA-256; supply `--corpus /path/to/silesia.zip` offline), builds the pinned upstream C++ reference at `8abad1d` (point `--ref-dir` or `MISA77_REF_DIR` to a local checkout), benchmarks `C++ ASM=ON`, `C++ ASM=OFF`, `Rust Scalar`, and `Rust SIMD` across both decode and encode on all 9 levels with exact byte-identity checking against C++ `ASM=ON`, and writes `report.md`, `report.tsv`, and `report.json` under `target/comparison-report/runs/`.
 
 ### Linux `perf` & Tracy 0.15.0
 
