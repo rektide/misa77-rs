@@ -182,18 +182,30 @@ pub(crate) fn parse_levels(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn rust_cli_cargo_args(profile: &str, features: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "build".to_string(),
+        "--profile".to_string(),
+        profile.to_string(),
+        "-p".to_string(),
+        "misa77-cli".to_string(),
+        "--no-default-features".to_string(),
+    ];
+    if !features.is_empty() {
+        args.push("--features".to_string());
+        args.push(features.join(","));
+    }
+    args
+}
+
 pub(crate) fn build_rust_cli(
     sh: &Shell,
     target: &Path,
     profile: &str,
     features: &[&str],
 ) -> Result<PathBuf> {
-    let mut c = cmd!(sh, "cargo build --profile {profile} -p misa77-cli");
-    if !features.is_empty() {
-        let joined = features.join(",");
-        c = c.args(["--features", &joined]);
-    }
-    c.run()?;
+    let args = rust_cli_cargo_args(profile, features);
+    cmd!(sh, "cargo {args...}").run()?;
     let dir_name = if profile == "dev" { "debug" } else { profile };
     Ok(target
         .join(dir_name)
@@ -294,5 +306,64 @@ fn main() -> Result<()> {
             )
         }
         Task::ComparisonReport(options) => oracle::comparison_report::run(&sh, &target, options),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_cli_cargo_args_always_disables_default_simd_unless_requested() {
+        assert_eq!(
+            rust_cli_cargo_args("release", &[]),
+            vec![
+                "build",
+                "--profile",
+                "release",
+                "-p",
+                "misa77-cli",
+                "--no-default-features",
+            ]
+        );
+        assert_eq!(
+            rust_cli_cargo_args("release", &["simd"]),
+            vec![
+                "build",
+                "--profile",
+                "release",
+                "-p",
+                "misa77-cli",
+                "--no-default-features",
+                "--features",
+                "simd",
+            ]
+        );
+        assert_eq!(
+            rust_cli_cargo_args("profiling", &["tracy"]),
+            vec![
+                "build",
+                "--profile",
+                "profiling",
+                "-p",
+                "misa77-cli",
+                "--no-default-features",
+                "--features",
+                "tracy",
+            ]
+        );
+        assert_eq!(
+            rust_cli_cargo_args("profiling", &["tracy", "simd"]),
+            vec![
+                "build",
+                "--profile",
+                "profiling",
+                "-p",
+                "misa77-cli",
+                "--no-default-features",
+                "--features",
+                "tracy,simd",
+            ]
+        );
     }
 }

@@ -11,7 +11,7 @@ name = "misa77"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["simd"]
 simd = ["misa77/simd"]
 tracy = ["misa77/tracy", "dep:tracy-client", "dep:tracy-client-sys"]
 

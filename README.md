@@ -27,7 +27,7 @@ Pinned upstream reference: **`welcome-to-the-sunny-side/misa77` at `8abad1d7ef6b
 | Crate | Path | Role |
 | --- | --- | --- |
 | `misa77` | [`crates/codec`](crates/codec) | Sans-IO `#![no_std]` core: wire/`MSA7` framing, Light/Heavy/Entropy decoders & 9 encoders, reusable SA-IS (`suffix::sais`), optional `simd` and `tracy` |
-| `misa77-cli` | [`crates/cli`](crates/cli) | `misa77` CLI (`compress`, `decompress`, `test`, `inspect`, `bench-raw`), atomic non-clobbering file writes, `--wait-for-tracy` |
+| `misa77-cli` | [`crates/cli`](crates/cli) | `misa77` CLI (`compress`, `decompress`, `test`, `inspect`, `bench-raw`), `simd` on by default (`--no-default-features` for scalar), atomic non-clobbering file writes, `--wait-for-tracy` |
 | `xtask` | [`xtask`](xtask) | Automation for pinned C++ `oracle`, bidirectional `interop`, Criterion `bench`, `compare-cpp`, Silesia `comparison-report`, Linux `perf`, and Tracy 0.15 capture |
 
 ### Cargo Features (`misa77`)
@@ -70,8 +70,8 @@ assert_eq!(out, input);
 ### CLI
 
 ```sh
-# Build release CLI with runtime-dispatched safe SIMD
-cargo build --release -p misa77-cli --features simd
+# Build release CLI (enables runtime-dispatched safe SIMD by default; add --no-default-features for pure scalar)
+cargo build --release -p misa77-cli
 
 # Compress / inspect / verify / decompress .misa77 containers (levels 1-6, 11-13)
 target/release/misa77 compress -l 3 input.bin -o input.misa77
