@@ -3,9 +3,11 @@
 //! By default the `std` feature is enabled (adding thin [`io`] helpers). Disable
 //! default features for a `#![no_std]` build:
 //! - `--no-default-features`: zero-allocation header inspection, `MSA7` container
-//!   framing, and slice-to-slice [`light`] decoding.
+//!   framing, slice-to-slice [`light`] / [`heavy`] decoding, and zero-allocation
+//!   incremental [`heavy::BlockState`] decoding.
 //! - `--no-default-features --features alloc`: adds heap-backed helpers (`decode_vec`,
-//!   reusable [`Decoder`], and future entropy/encoder workspaces) without `std`.
+//!   reusable [`Decoder`], [`heavy::StreamDecoder`], and entropy/encoder workspaces)
+//!   without `std`.
 
 #![forbid(unsafe_code)]
 #![no_std]
@@ -42,6 +44,7 @@ pub mod io;
 pub mod light;
 #[cfg(feature = "simd")]
 pub mod simd;
+pub mod stream;
 #[cfg(feature = "alloc")]
 pub mod suffix;
 pub mod wire;
@@ -53,6 +56,7 @@ pub use codec::{
 };
 pub use codec::{decode_container_into, decode_into};
 pub use error::{CorruptKind, Error};
+pub use stream::{Step, StepProgress, StreamConfig};
 pub use wire::{
     CONTAINER_HEADER_SIZE, CONTAINER_MAGIC, ContainerHeader, ContainerVersion, DecodeConfig,
     EncodeConfig, Format, HEADER_SIZE, Header, HeavyCodebook, Level, MAX_SRC_SIZE,

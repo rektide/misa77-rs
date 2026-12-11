@@ -164,8 +164,32 @@ pub struct HeavyStats {
 }
 
 #[inline(always)]
-fn read_u24_le(src: &[u8], off: usize) -> usize {
+pub(crate) fn read_u24_le(src: &[u8], off: usize) -> usize {
     (src[off] as usize) | ((src[off + 1] as usize) << 8) | ((src[off + 2] as usize) << 16)
+}
+
+/// Cursor positions within a single Heavy block's `[cmd][off][lit]` wire payload.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BlockCursor {
+    pub(crate) cp: usize,
+    pub(crate) cp_end: usize,
+    pub(crate) op: usize,
+    pub(crate) op_end: usize,
+    pub(crate) lp: usize,
+    pub(crate) lp_end: usize,
+}
+
+/// Completion state of a resumable Heavy block chunk decode.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum BlockChunkStatus {
+    /// All commands and trailing literals in the block have been decoded.
+    Complete,
+    /// Decoding paused mid-block because the current output slab cannot fit the next token
+    /// or trailing literal chunk.
+    SlabFull {
+        /// Minimum free slab bytes needed to execute the next token or trailing literal byte.
+        min_needed: usize,
+    },
 }
 
 /// Decode a complete Heavy stream (`flags = 0x01` or `0x05`) into `dst`,
@@ -295,10 +319,16 @@ fn copy_big_lit_fast<K: CopyKernel>(
     }
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ExactStepOutcome {
+    Continue,
+    SlabFull { min_needed: usize },
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn decode_exact_step(
+fn decode_exact_step<const RESUMABLE: bool>(
     src: &[u8],
     dst: &mut [u8],
     tables: &DecodeTables,
@@ -308,11 +338,11 @@ fn decode_exact_step(
     lp: &mut usize,
     lp_end: usize,
     out: &mut usize,
-    out_lim: usize,
+    tok_slab_lim: usize,
+    stream_out_lim: usize,
     repeat_v: &mut Option<usize>,
-) -> Result<(), Error> {
+) -> Result<ExactStepOutcome, Error> {
     let c = src[*cp] as usize;
-    *cp += 1;
 
     let lit = tables.full_lit[c] as usize;
     let len = tables.full_len[c] as usize;
@@ -321,9 +351,16 @@ fn decode_exact_step(
     if lit > lp_end - *lp || ob > op_end - *op {
         return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
     }
-    if *out > out_lim || lit + len > out_lim - *out {
+    if *out > stream_out_lim || lit + len > stream_out_lim - *out {
         return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
     }
+    if RESUMABLE && (*out > tok_slab_lim || lit + len > tok_slab_lim - *out) {
+        return Ok(ExactStepOutcome::SlabFull {
+            min_needed: lit + len,
+        });
+    }
+
+    *cp += 1;
 
     if lit > 0 {
         dst[*out..*out + lit].copy_from_slice(&src[*lp..*lp + lit]);
@@ -349,36 +386,42 @@ fn decode_exact_step(
         copy_match_big(dst, *out, dis, len);
         *out += len;
     }
-    Ok(())
+    Ok(ExactStepOutcome::Continue)
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn decode_fast_block_with<const IS_TABLE_S: bool, K: CopyKernel>(
+fn decode_fast_block_with<const IS_TABLE_S: bool, const RESUMABLE: bool, K: CopyKernel>(
     src: &[u8],
     dst: &mut [u8],
-    mut cp: usize,
-    cp_end: usize,
-    mut op: usize,
-    op_end: usize,
-    mut lp: usize,
-    lp_end: usize,
-    mut out: usize,
-    out_lim: usize,
-    mut repeat_v: Option<usize>,
+    cursor: &mut BlockCursor,
+    out_slot: &mut usize,
+    tok_slab_lim: usize,
+    stream_out_lim: usize,
+    slab_cap: usize,
+    stream_total_lim: usize,
+    repeat_slot: &mut Option<usize>,
     kernel: K,
-) -> Result<(usize, Option<usize>), Error> {
+) -> Result<BlockChunkStatus, Error> {
     let tables = if IS_TABLE_S {
         tables_for(HeavyCodebook::S)
     } else {
         tables_for(HeavyCodebook::A)
     };
     let pack = if IS_TABLE_S { &PACK_S } else { &PACK_A };
-    let n = dst.len();
+
+    let mut cp = cursor.cp;
+    let cp_end = cursor.cp_end;
+    let mut op = cursor.op;
+    let op_end = cursor.op_end;
+    let mut lp = cursor.lp;
+    let lp_end = cursor.lp_end;
+    let mut out = *out_slot;
+    let mut repeat_v = *repeat_slot;
 
     // Advance with exact step until repeat distance is initialized (typically 1-2 tokens in block 0).
     while cp < cp_end && repeat_v.is_none() {
-        decode_exact_step(
+        match decode_exact_step::<RESUMABLE>(
             src,
             dst,
             tables,
@@ -388,15 +431,26 @@ fn decode_fast_block_with<const IS_TABLE_S: bool, K: CopyKernel>(
             &mut lp,
             lp_end,
             &mut out,
-            out_lim,
+            tok_slab_lim,
+            stream_out_lim,
             &mut repeat_v,
-        )?;
+        )? {
+            ExactStepOutcome::Continue => {}
+            ExactStepOutcome::SlabFull { min_needed } => {
+                cursor.cp = cp;
+                cursor.op = op;
+                cursor.lp = lp;
+                *out_slot = out;
+                *repeat_slot = repeat_v;
+                return Ok(BlockChunkStatus::SlabFull { min_needed });
+            }
+        }
     }
 
     if let Some(v_init) = repeat_v {
         let mut v = v_init as u32;
         let cmd_slice = &src[..cp_end];
-        let dst_inner = &mut dst[..out_lim];
+        let dst_inner = &mut dst[..tok_slab_lim];
 
         // Phase 1: 4-small-token single-budget loop with call-free inline big-token fast path.
         if let (Some(cp_lim), Some(op_lim), Some(lp_lim), Some(out_lim_g)) = (
@@ -474,21 +528,59 @@ fn decode_fast_block_with<const IS_TABLE_S: bool, K: CopyKernel>(
                 if hit_big != usize::MAX {
                     let blen = pack.full_len[hit_big] as usize;
                     if blen > 0 {
-                        if blen > dst_inner.len() - out {
-                            return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                        if RESUMABLE {
+                            if blen > stream_out_lim - out {
+                                return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                            }
+                            let dis = (v as usize) + MIN_DIS;
+                            if dis > out {
+                                return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                            }
+                            if blen > dst_inner.len() - out {
+                                if lp > lp_end || op > op_end {
+                                    return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+                                }
+                                cursor.cp = cp - 1;
+                                cursor.op = op;
+                                cursor.lp = lp;
+                                *out_slot = out;
+                                *repeat_slot = Some(v as usize);
+                                return Ok(BlockChunkStatus::SlabFull { min_needed: blen });
+                            }
+                            copy_big_match_fast(dst_inner, out, dis, blen, kernel);
+                            out += blen;
+                        } else {
+                            if blen > dst_inner.len() - out {
+                                return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                            }
+                            let dis = (v as usize) + MIN_DIS;
+                            if dis > out {
+                                return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                            }
+                            copy_big_match_fast(dst_inner, out, dis, blen, kernel);
+                            out += blen;
                         }
-                        let dis = (v as usize) + MIN_DIS;
-                        if dis > out {
-                            return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
-                        }
-                        copy_big_match_fast(dst_inner, out, dis, blen, kernel);
-                        out += blen;
                     } else {
                         let blit = pack.full_lit[hit_big] as usize;
                         if lp > lp_end || blit > lp_end - lp {
                             return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
                         }
-                        if blit > dst_inner.len() - out {
+                        if RESUMABLE {
+                            if blit > stream_out_lim - out {
+                                return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                            }
+                            if blit > dst_inner.len() - out {
+                                if op > op_end {
+                                    return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+                                }
+                                cursor.cp = cp - 1;
+                                cursor.op = op;
+                                cursor.lp = lp;
+                                *out_slot = out;
+                                *repeat_slot = Some(v as usize);
+                                return Ok(BlockChunkStatus::SlabFull { min_needed: blit });
+                            }
+                        } else if blit > dst_inner.len() - out {
                             return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
                         }
                         copy_big_lit_fast(src, dst_inner, lp, out, blit, kernel);
@@ -512,21 +604,59 @@ fn decode_fast_block_with<const IS_TABLE_S: bool, K: CopyKernel>(
                 if (p as i32) < 0 {
                     let blen = pack.full_len[c] as usize;
                     if blen > 0 {
-                        if blen > dst_inner.len() - out {
-                            return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                        if RESUMABLE {
+                            if blen > stream_out_lim - out {
+                                return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                            }
+                            let dis = (v as usize) + MIN_DIS;
+                            if dis > out {
+                                return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                            }
+                            if blen > dst_inner.len() - out {
+                                if lp > lp_end || op > op_end {
+                                    return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+                                }
+                                cursor.cp = cp - 1;
+                                cursor.op = op;
+                                cursor.lp = lp;
+                                *out_slot = out;
+                                *repeat_slot = Some(v as usize);
+                                return Ok(BlockChunkStatus::SlabFull { min_needed: blen });
+                            }
+                            copy_big_match_fast(dst_inner, out, dis, blen, kernel);
+                            out += blen;
+                        } else {
+                            if blen > dst_inner.len() - out {
+                                return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                            }
+                            let dis = (v as usize) + MIN_DIS;
+                            if dis > out {
+                                return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
+                            }
+                            copy_big_match_fast(dst_inner, out, dis, blen, kernel);
+                            out += blen;
                         }
-                        let dis = (v as usize) + MIN_DIS;
-                        if dis > out {
-                            return Err(Error::Corrupt(CorruptKind::DistanceOutOfBounds));
-                        }
-                        copy_big_match_fast(dst_inner, out, dis, blen, kernel);
-                        out += blen;
                     } else {
                         let blit = pack.full_lit[c] as usize;
                         if lp > lp_end || blit > lp_end - lp {
                             return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
                         }
-                        if blit > dst_inner.len() - out {
+                        if RESUMABLE {
+                            if blit > stream_out_lim - out {
+                                return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
+                            }
+                            if blit > dst_inner.len() - out {
+                                if op > op_end {
+                                    return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
+                                }
+                                cursor.cp = cp - 1;
+                                cursor.op = op;
+                                cursor.lp = lp;
+                                *out_slot = out;
+                                *repeat_slot = Some(v as usize);
+                                return Ok(BlockChunkStatus::SlabFull { min_needed: blit });
+                            }
+                        } else if blit > dst_inner.len() - out {
                             return Err(Error::Corrupt(CorruptKind::TokenPastSuffixBoundary));
                         }
                         copy_big_lit_fast(src, dst_inner, lp, out, blit, kernel);
@@ -572,7 +702,7 @@ fn decode_fast_block_with<const IS_TABLE_S: bool, K: CopyKernel>(
     }
 
     while cp < cp_end {
-        decode_exact_step(
+        match decode_exact_step::<RESUMABLE>(
             src,
             dst,
             tables,
@@ -582,9 +712,20 @@ fn decode_fast_block_with<const IS_TABLE_S: bool, K: CopyKernel>(
             &mut lp,
             lp_end,
             &mut out,
-            out_lim,
+            tok_slab_lim,
+            stream_out_lim,
             &mut repeat_v,
-        )?;
+        )? {
+            ExactStepOutcome::Continue => {}
+            ExactStepOutcome::SlabFull { min_needed } => {
+                cursor.cp = cp;
+                cursor.op = op;
+                cursor.lp = lp;
+                *out_slot = out;
+                *repeat_slot = repeat_v;
+                return Ok(BlockChunkStatus::SlabFull { min_needed });
+            }
+        }
     }
 
     if lp > lp_end || op > op_end {
@@ -595,15 +736,38 @@ fn decode_fast_block_with<const IS_TABLE_S: bool, K: CopyKernel>(
     }
 
     let trailing = lp_end - lp;
-    if trailing > n - out {
+    if trailing > stream_total_lim - out {
         return Err(Error::Corrupt(CorruptKind::OutputSizeMismatch));
     }
-    if trailing > 0 {
+    if RESUMABLE {
+        if trailing > 0 {
+            let slab_avail = slab_cap.saturating_sub(out);
+            let take = trailing.min(slab_avail);
+            if take > 0 {
+                dst[out..out + take].copy_from_slice(&src[lp..lp + take]);
+                lp += take;
+                out += take;
+            }
+            if lp < lp_end {
+                cursor.cp = cp;
+                cursor.op = op;
+                cursor.lp = lp;
+                *out_slot = out;
+                *repeat_slot = repeat_v;
+                return Ok(BlockChunkStatus::SlabFull { min_needed: 1 });
+            }
+        }
+    } else if trailing > 0 {
         dst[out..out + trailing].copy_from_slice(&src[lp..lp_end]);
         out += trailing;
     }
 
-    Ok((out, repeat_v))
+    cursor.cp = cp;
+    cursor.op = op;
+    cursor.lp = lp;
+    *out_slot = out;
+    *repeat_slot = repeat_v;
+    Ok(BlockChunkStatus::Complete)
 }
 
 #[inline(never)]
@@ -617,25 +781,81 @@ fn decode_fast_block<const IS_TABLE_S: bool>(
     op_end: usize,
     lp: usize,
     lp_end: usize,
-    out: usize,
+    mut out: usize,
     out_lim: usize,
-    repeat_v: Option<usize>,
+    mut repeat_v: Option<usize>,
 ) -> Result<(usize, Option<usize>), Error> {
+    let mut cursor = BlockCursor {
+        cp,
+        cp_end,
+        op,
+        op_end,
+        lp,
+        lp_end,
+    };
+    let n = dst.len();
+    #[cfg(feature = "simd")]
+    {
+        let level = fearless_simd::Level::new();
+        let _ = fearless_simd::dispatch!(level, simd => {
+            decode_fast_block_with::<IS_TABLE_S, false, _>(
+                src,
+                dst,
+                &mut cursor,
+                &mut out,
+                out_lim,
+                out_lim,
+                n,
+                n,
+                &mut repeat_v,
+                SimdCopy(simd),
+            )
+        })?;
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        decode_fast_block_with::<IS_TABLE_S, false, _>(
+            src,
+            dst,
+            &mut cursor,
+            &mut out,
+            out_lim,
+            out_lim,
+            n,
+            n,
+            &mut repeat_v,
+            ScalarCopy,
+        )?;
+    }
+    Ok((out, repeat_v))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_fast_block_chunk<const IS_TABLE_S: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    cursor: &mut BlockCursor,
+    out: &mut usize,
+    tok_slab_lim: usize,
+    stream_out_lim: usize,
+    slab_cap: usize,
+    stream_total_lim: usize,
+    repeat_v: &mut Option<usize>,
+) -> Result<BlockChunkStatus, Error> {
     #[cfg(feature = "simd")]
     {
         let level = fearless_simd::Level::new();
         fearless_simd::dispatch!(level, simd => {
-            decode_fast_block_with::<IS_TABLE_S, _>(
+            decode_fast_block_with::<IS_TABLE_S, true, _>(
                 src,
                 dst,
-                cp,
-                cp_end,
-                op,
-                op_end,
-                lp,
-                lp_end,
+                cursor,
                 out,
-                out_lim,
+                tok_slab_lim,
+                stream_out_lim,
+                slab_cap,
+                stream_total_lim,
                 repeat_v,
                 SimdCopy(simd),
             )
@@ -643,17 +863,15 @@ fn decode_fast_block<const IS_TABLE_S: bool>(
     }
     #[cfg(not(feature = "simd"))]
     {
-        decode_fast_block_with::<IS_TABLE_S, _>(
+        decode_fast_block_with::<IS_TABLE_S, true, _>(
             src,
             dst,
-            cp,
-            cp_end,
-            op,
-            op_end,
-            lp,
-            lp_end,
+            cursor,
             out,
-            out_lim,
+            tok_slab_lim,
+            stream_out_lim,
+            slab_cap,
+            stream_total_lim,
             repeat_v,
             ScalarCopy,
         )

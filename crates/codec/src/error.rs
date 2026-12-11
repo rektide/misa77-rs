@@ -25,6 +25,13 @@ pub enum Error {
     UncompressedSizeTooLarge(u64),
     /// Declared uncompressed size exceeds caller's configured safety limit.
     OutputLimitExceeded { declared: u64, limit: usize },
+    /// A single block's compressed wire length exceeds the configured streaming limit.
+    BlockTooLarge {
+        /// Compressed wire length of the offending block in bytes (header + payload).
+        compressed: usize,
+        /// Configured maximum compressed bytes per block.
+        limit: usize,
+    },
     /// Caller-provided destination slice is smaller than the declared output.
     OutputBufferTooSmall { needed: usize, available: usize },
     /// Input slice contains unconsumed trailing bytes past the valid stream.
@@ -102,6 +109,12 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "declared output size {declared} exceeds configured limit {limit}"
+                )
+            }
+            Self::BlockTooLarge { compressed, limit } => {
+                write!(
+                    f,
+                    "block compressed size {compressed} exceeds configured limit {limit}"
                 )
             }
             Self::OutputBufferTooSmall { needed, available } => {
