@@ -8,6 +8,17 @@
 //!   before its suffix; Entropy stores its `[32B prefix][48B suffix]` at EOF).
 //!   These helpers validate the leading header before allocating output buffers.
 //!
+//! # Upstream Compatibility
+//!
+//! **Intentional Rust extension (not present in upstream C++ `misa77` `0.9.0` / `8abad1d`):**
+//! Upstream's C++ library exposes only whole-buffer pointer APIs (`misa77::compress` /
+//! `misa77::decompress`), and its `misa` CLI uses POSIX `mmap` on regular files. This
+//! module provides portable `std::io::Read` / `std::io::Write` helpers consuming and
+//! producing exact upstream raw streams and `MSA7` containers, with bounded-RAM
+//! streaming on Heavy inputs, whole-stream buffering where required by Light and
+//! non-seekable Entropy wire layouts, [`DecodeConfig::max_output_size`] pre-allocation
+//! limits, and strict trailing-input rejection.
+//!
 //! # Example
 //!
 //! ```

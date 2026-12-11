@@ -1,4 +1,17 @@
 //! SUB literal residual reconstruction and DELTA cell restoration for the Entropy format.
+//!
+//! # Upstream Compatibility
+//!
+//! Matches upstream `misa77` `0.9.0` (`8abad1d`, `src/decompressor_zoo/entropy_safe_dimpl.h`
+//! and `entropy_safe_kernels`) on SUB wrapping byte addition and per-4 KiB-cell ascending
+//! DELTA restoration for strides `0..=32`.
+//!
+//! Implementation divergences:
+//! - Replaces upstream's `.S` assembly DELTA kernels with register-accumulated portable
+//!   strided loops ([`delta_restore_cell_portable`]), safe AVX2/SSE2/NEON strided-DELTA
+//!   kernels (`simd::delta_restore_block` under `feature = "simd"`), and permanent scalar
+//!   semantic oracles ([`sub_copy_scalar`], [`delta_restore_cell_scalar`],
+//!   [`delta_restore_block_scalar`]).
 
 use crate::entropy::{CELL_SIZE, MAX_STRIDE};
 

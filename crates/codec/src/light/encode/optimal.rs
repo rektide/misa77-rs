@@ -1,5 +1,16 @@
 //! Level-5 Light encoder (`light_optimal`), ported faithfully from upstream
 //! `src/compressor_zoo/light_optimal_cimpl.h` under `#![forbid(unsafe_code)]`.
+//!
+//! # Upstream Compatibility
+//!
+//! Produces **100% byte-for-byte identical** Light streams to upstream `light_optimal_cimpl`
+//! (`8abad1d`), including identical 384 KiB parse blocks (`3 << 17`), 3-level 64-way
+//! `LiveSet` window tracking, and DP tie-breaking.
+//!
+//! Implementation divergence: delegates suffix-array construction to the reusable
+//! `#![no_std]` + `alloc` [`SaisScratch`] (with a compact `u16` top-level byte pass)
+//! stored inside [`EncodeScratch`] instead of upstream's per-call `sais_chan` with
+//! widened `int32_t` input and `__builtin_prefetch`.
 
 use alloc::vec::Vec;
 

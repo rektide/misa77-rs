@@ -12,6 +12,22 @@
 //!   and DELTA forms when any cell proposes a stride; plain wins ties).
 //! - Pass 2 reprices from pass-1 streams and runs a 3-arrival repeat-distance-aware DP
 //!   parse, emitting modes `0..=4` (plain, SUB, DELTA, SUB+DELTA, or stored fallback).
+//!
+//! # Upstream Compatibility
+//!
+//! Produces **100% byte-for-byte identical** streams to upstream `entropy_optimal_cimpl`
+//! (`8abad1d`) on all standard fixtures and Silesia files, preserving exact binary-tree
+//! match lists, DELTA stride proposals, and 3-arrival DP tie-breaking.
+//!
+//! Implementation divergences:
+//! - Uses index-based safe `TreeFinder` `hang` slots (instead of C++ `uint32_t*`
+//!   pointer-to-slot links) and pure-`core` `< 1 ULP` `log2_f64` (instead of `libm`
+//!   `std::log2`) for `#![forbid(unsafe_code)]` and `#![no_std]` + `alloc`.
+//! - Arranges DP arrival lanes inside a single reusable buffer with cache-set
+//!   staggering (`LANE_STAGGER = 168`) to avoid L1 aliasing while keeping identical
+//!   tie-breaking semantics.
+//! - Retains [`encode_l13_scalar`] alongside runtime-dispatched `fearless_simd`
+//!   [`encode_l13`].
 
 use alloc::{boxed::Box, vec::Vec};
 

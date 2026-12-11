@@ -12,6 +12,19 @@
 //! - selects plain (`MODE_VANILLA = 0`) vs SUB (`MODE_SUB = 1`),
 //! - falls back to raw `MODE_STORED = 4` when coding saves less than 5% (leaving
 //!   carried repeat distance unchanged).
+//!
+//! # Upstream Compatibility
+//!
+//! Produces **100% byte-for-byte identical** Entropy blocks and streams to upstream
+//! `src/entropy/block_coder.h` (`8abad1d`).
+//!
+//! Implementation divergences:
+//! - Replaces C++ `libm` `std::log2` with a pure-`core` IEEE-754 `log2_f64` polynomial
+//!   accurate to `< 1 ULP` for all positive normal `f64` values so the entire Entropy
+//!   encoder compiles under `#![no_std]` + `alloc` with zero math-library dependencies
+//!   while preserving exact fixed-point prices and block-mode decisions.
+//! - Retains all 10 stream buffers inside [`EntropyBlockCoder`] for zero-reallocation
+//!   reuse across [`crate::Encoder`] calls.
 
 use alloc::{boxed::Box, vec::Vec};
 

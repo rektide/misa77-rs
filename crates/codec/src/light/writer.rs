@@ -5,6 +5,14 @@
 //! - Non-small mode (`n > 32`): 8-byte header, 8-byte little-endian suffix count,
 //!   forward control stream, reverse-order literal runs (forward bytes within each
 //!   run), and a raw trailing suffix of at least 32 bytes.
+//!
+//! # Upstream Compatibility
+//!
+//! Emits exact upstream `misa77` `0.9.0` (`8abad1d`, `src/format.h`) Light wire framing.
+//! Exposing the two-cursor writer as a standalone `#![no_std]`, zero-allocation public
+//! API (and capping the working slice at `compress_bound` to avoid cold-page touches on
+//! oversized caller buffers) is a Rust modularization improvement over upstream's inline
+//! raw-pointer emission inside each `light_*_cimpl.h`.
 
 use crate::{
     error::Error,

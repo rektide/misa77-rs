@@ -6,6 +6,20 @@
 //! Uses 3/4/8-byte hash tables, greedy scoring with lookahead and back-extension,
 //! previous-block price table reuse, and the shared [`EntropyBlockCoder`] (plain,
 //! SUB, and stored modes; no DELTA).
+//!
+//! # Upstream Compatibility
+//!
+//! Produces **100% byte-for-byte identical** streams to upstream `entropy_fast_cimpl`
+//! (`8abad1d`) on all standard fixtures and Silesia files.
+//!
+//! Implementation divergences:
+//! - Replaces upstream's per-position `__builtin_prefetch` (`pf_dist = 64`) with a
+//!   `#![forbid(unsafe_code)]` ring-buffered read-burst cache warmer (`PF_DIST = 32`,
+//!   `PF_CHUNK = 128`, `HQ_N = 256`) that touches target hash buckets in batches ahead
+//!   of insertion without unsafe intrinsics.
+//! - Specializes the `> 512 KiB` full-size table path via fixed-array `LargeTables`
+//!   to eliminate inner-loop bounds checks while retaining dynamic table sizing for
+//!   smaller inputs.
 
 use crate::{
     entropy::{

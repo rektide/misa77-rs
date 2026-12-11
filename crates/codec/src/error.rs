@@ -3,6 +3,20 @@ use core::fmt;
 use crate::wire::{ContainerVersion, Format, Level};
 
 /// Errors returned by the sans-IO `misa77` codec and framing layer.
+///
+/// # Upstream Compatibility
+///
+/// Upstream C++ `misa77` `0.9.0` (`8abad1d`, `include/misa77/misa77.h`) reports
+/// all compression and decompression failures by returning `0` (which is also
+/// the return value for a valid empty 0-byte payload). This crate intentionally
+/// diverges by surfacing structured `Error` and [`CorruptKind`] diagnostics,
+/// including strict checks upstream omits:
+/// - [`Error::TrailingInput`] for unconsumed bytes after small-mode streams and
+///   non-small Heavy streams (upstream ignores them);
+/// - [`Error::OutputLimitExceeded`] and [`Error::BlockTooLarge`] for caller-configured
+///   pre-allocation and streaming zip-bomb caps;
+/// - [`Error::ContainerFormatMismatch`] when an `MSA7` header version disagrees
+///   with the inner 8-byte stream header.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Error {
@@ -71,6 +85,18 @@ pub enum Error {
 }
 
 /// Specific bitstream invariant violated during decoding.
+///
+/// # Upstream Compatibility
+///
+/// Every stream rejected by upstream `misa77` `0.9.0` (`8abad1d`) is also rejected
+/// here with a specific `CorruptKind`. In addition, this crate strictly enforces
+/// wire invariants that upstream's permissive decoders do not reject:
+/// - [`CorruptKind::InvalidMatchLength`] rejects Light match codes `0`, `30`, and `31`
+///   (upstream's Light decoder computes `(token & 0x1F) + 3` without range checking);
+/// - [`CorruptKind::CursorOverlap`] verifies exact `front == back` convergence at Light
+///   loop exit (upstream checks only `out == out_limit`);
+/// - [`CorruptKind::UnusedBlockBytes`] rejects unread Heavy block offset bytes
+///   (`op != op_end`, whereas upstream checks only `op > op_end`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CorruptKind {

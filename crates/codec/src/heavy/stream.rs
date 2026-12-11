@@ -12,6 +12,22 @@
 //!   [`crate::stream::StreamConfig`], exposing native backpressure through
 //!   `StreamDecoder::output` and `StreamDecoder::consume_output`.
 //!
+//! # Upstream Compatibility
+//!
+//! **Intentional Rust extension (not present in upstream C++ `misa77` `0.9.0` / `8abad1d`):**
+//! Upstream's C++ library only offers whole-buffer `misa77::decompress`. Because the
+//! Heavy wire format is strictly forward-ordered (9-byte block headers followed by
+//! self-contained `cmd`/`off`/`lit` streams and bounded history windows of `65,568` B
+//! for Codebook S or `16,777,248` B for Codebook A), this module decodes standard
+//! upstream Heavy streams incrementally in bounded RAM without any wire changes:
+//! - Shares the batched fast block kernel with [`crate::heavy::decode_fast`] via
+//!   `const RESUMABLE: bool`, enabling intra-block pausing on slab exhaustion with zero
+//!   cost on the non-resumable whole-slice path.
+//! - Enforces [`crate::stream::StreamConfig::max_block_compressed_bytes`] (zip-bomb
+//!   block cap), [`crate::stream::StreamConfig::max_output_size`], unread block offset
+//!   checks ([`CorruptKind::UnusedBlockBytes`]), and exact trailing-byte checks
+//!   ([`Error::TrailingInput`]) in `finish`.
+//!
 //! # Example (`StreamDecoder`)
 //!
 //! ```

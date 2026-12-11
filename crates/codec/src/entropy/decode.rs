@@ -1,4 +1,18 @@
 //! Entropy format decoder (reusable scratch, exact scalar semantic oracle, and stream inspection).
+//!
+//! # Upstream Compatibility
+//!
+//! Wire-compatible with upstream `entropy_safe_dimpl` and `entropy_safe_kernels` (`8abad1d`),
+//! with intentional safety, reuse, and strictness divergences:
+//! - Replaces upstream's `.S` assembly command loop with a unified clamped 4-command
+//!   batched safe Rust loop (`CMD_GROUP = 4`, `CMD_LIT_WIN = 64`, `CMD_DST_SLACK = 256`)
+//!   covering all distances up to `16 MiB` without unsafe pointer arithmetic, backed by
+//!   single-dispatch `fearless_simd` kernels when `feature = "simd"` is enabled.
+//! - Retains [`decode_scalar`] / [`run_commands_scalar`] permanently as exact semantic
+//!   oracles, and exposes [`EntropyScratch`] for cross-call reuse inside [`crate::Decoder`]
+//!   (upstream allocates a fresh scratch slab per `misa77::decompress` call).
+//! - Strictly rejects trailing bytes in small mode (`n <= 128`) with
+//!   [`Error::TrailingInput`] (upstream checks only `src_size < header_size + original_size`).
 
 use alloc::{boxed::Box, vec::Vec};
 use core::ops::Range;

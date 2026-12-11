@@ -1,4 +1,20 @@
 //! Entropy format encoders (Level 11 `fast`, Level 12 `mid`, Level 13 `optimal`, and shared hash tables).
+//!
+//! # Upstream Compatibility
+//!
+//! All three Entropy encoders ([`encode_l11`], [`encode_l12`], [`encode_l13`]) produce
+//! **100% byte-for-byte identical** streams to upstream `misa77` `0.9.0` (`8abad1d`,
+//! `src/compressor_zoo/entropy_{fast,mid,optimal}_cimpl.h`) across all standard fixtures
+//! and Silesia files, under both scalar and `simd` builds.
+//!
+//! Intentional implementation divergences:
+//! - Pure `#![forbid(unsafe_code)]` and `#![no_std]` + `alloc` (using pure-`core`
+//!   `< 1 ULP` `log2_f64` instead of `libm` `std::log2`).
+//! - [`EntropyEncodeScratch`] retains hash tables, block coder buffers, and lazily
+//!   allocated L12/L13 workspaces across [`crate::Encoder`] calls.
+//! - Replaces `__builtin_prefetch` and C++ multi-TU intrinsics with safe ring-buffered
+//!   read-burst warming (`L11`), staggered DP lane layouts (`L12`/`L13`), and
+//!   single-entry `fearless_simd` dispatch.
 
 use alloc::{boxed::Box, vec::Vec};
 

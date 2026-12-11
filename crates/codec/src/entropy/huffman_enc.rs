@@ -10,6 +10,13 @@
 //! Symbol `j` (0-indexed from the end of `s`, i.e. `s[n - 1 - j]`) is written to
 //! bit string `j % 12`, LSB-first within each byte, using bit-reversed canonical
 //! codewords assigned in `(length, symbol)` order.
+//!
+//! # Upstream Compatibility
+//!
+//! Produces **100% byte-for-byte identical** Huffman tables, code lengths (via
+//! identical tie-breaking package-merge), and 12-way bit-strings to upstream
+//! `huffman_encoder.h` (`8abad1d`), implemented with zero `unsafe` slice writes
+//! instead of raw-pointer `storeu8` over-writes.
 
 use crate::entropy::huffman::{
     BITMAP_BYTES, FLAT_TABLE_SIZE, MAX_CODE_LEN, PAYLOAD_SPLIT, SIZE_FIELDS, SYMBOL_CNT,

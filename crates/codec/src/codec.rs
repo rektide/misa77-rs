@@ -1,4 +1,17 @@
 //! Top-level sans-IO codec entry points and reusable `Decoder` / `Encoder` workspaces.
+//!
+//! # Upstream Compatibility
+//!
+//! Mirrors upstream `misa77::compress` and `misa77::decompress` (`include/misa77/misa77.h`,
+//! `8abad1d`) on the wire while diverging intentionally in API ergonomics and strictness:
+//! - **Typed `Result<usize, Error>`:** Distinguishes valid 0-byte payloads (`Ok(0)`) from
+//!   errors instead of upstream's `0`-return sentinel.
+//! - **Strict trailing-input rejection:** All decode entry points reject unconsumed trailing
+//!   bytes with [`Error::TrailingInput`] (upstream ignores trailing bytes in small mode across
+//!   all three formats and after the final block of non-small Heavy streams).
+//! - **Reusable workspaces & pre-allocation caps:** `Decoder` and `Encoder` retain scratch
+//!   buffers across calls (upstream allocates fresh `std::vector` / scratch per call), and
+//!   allocating helpers enforce `DecodeConfig::max_output_size` before sizing output buffers.
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
@@ -20,6 +33,12 @@ use crate::{
 ///
 /// For Light and Heavy streams this performs zero heap allocation.
 /// Entropy decoding requires the `alloc` feature (enabled by default).
+///
+/// # Upstream Compatibility
+///
+/// Wire-compatible with upstream `misa77::decompress` (`8abad1d`), but returns
+/// `Result<usize, Error>` (separating empty streams `Ok(0)` from errors) and
+/// strictly rejects unconsumed trailing input with [`Error::TrailingInput`].
 pub fn decode_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
     crate::zone!("misa77.decompress");
     let hdr = Header::parse(src)?;
@@ -42,6 +61,12 @@ pub fn decode_container_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error>
 /// Decode a raw `misa77` stream into a newly allocated `Vec<u8>`.
 ///
 /// Validates the header and `cfg.max_output_size` before allocating.
+///
+/// # Upstream Compatibility
+///
+/// Extends upstream `misa77::decompress` (`8abad1d`) with caller-configurable
+/// [`DecodeConfig::max_output_size`] pre-allocation protection and strict
+/// [`Error::TrailingInput`] rejection.
 #[cfg(feature = "alloc")]
 pub fn decode_vec(src: &[u8], cfg: DecodeConfig) -> Result<Vec<u8>, Error> {
     let mut decoder = Decoder::new();

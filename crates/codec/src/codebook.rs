@@ -1,6 +1,21 @@
 //! Heavy and Entropy format 256-entry command codebooks and compile-time
 //! derived decode tables matching upstream `misa77` 0.9.0 (`src/codebook.h`
 //! and `src/format.h`).
+//!
+//! # Upstream Compatibility
+//!
+//! Pinned upstream reference: `welcome-to-the-sunny-side/misa77` `0.9.0` (`8abad1d`).
+//!
+//! - **Exact codebook & invariant parity:** [`CODEBOOK_A`], [`CODEBOOK_S`], and
+//!   [`ENTROPY_CODEBOOK`] match upstream `codebook_a`, `codebook_s`, and
+//!   `entropy::codebook` entry-for-entry across all 256 command bytes, including
+//!   [`HEAVY_MIN_DIS`] (`33`), [`ENTROPY_FIRST_NEW`] (`131`), and all compile-time
+//!   well-formedness, distinctness, and power-of-two composability assertions.
+//! - **Implementation divergence:** [`TABLES_A`], [`TABLES_S`], and [`ENTROPY_TABLES`]
+//!   (alongside the Heavy fast decoder's internal compile-time packed `u64` tables
+//!   `PACK_A` / `PACK_S`) are pure `const`-evaluated safe Rust structures replacing
+//!   upstream's hand-written `.S` assembly table layouts (`kernel_tables` /
+//!   `command_table` ABI-pinned to `x86_64.inc` and `aarch64.inc`).
 
 use crate::wire::HeavyCodebook;
 

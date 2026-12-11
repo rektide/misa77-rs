@@ -2,6 +2,28 @@
 //!
 //! Works under `--no-default-features` (`#![no_std]`, zero heap allocation).
 //!
+//! # Upstream Compatibility
+//!
+//! Matches upstream `misa77` `0.9.0` (`8abad1d`, `include/misa77/misa77.h`,
+//! `src/format.h`, and `app/misa77_cli.cpp`):
+//! - **Exact wire & bound parity:** 8-byte little-endian stream header
+//!   (`56`-bit length `<= MAX_SRC_SIZE = 10^15` + `8`-bit `flags` in
+//!   `{0x00, 0x01, 0x05, 0x02}`), 6-byte `MSA7` container header (`v1` Light,
+//!   `v3` Heavy, `v4` Entropy; retired `v2` rejected; reserved flags byte `0`),
+//!   raw-mode thresholds (`32` B Light/Heavy, `128` B Entropy),
+//!   [`compress_bound`], and [`decompressed_buffer_bound`].
+//! - **Intentional divergences:**
+//!   - [`Header::parse`] validates all 8 flags bits (upstream's Light dispatcher
+//!     masks only the low 2 format bits and reads the full 64-bit word as length)
+//!     and enforces `uncompressed_len <= MAX_SRC_SIZE` with typed [`Error`]s.
+//!   - [`compress_bound`] returns `Result<u64, Error>` (enforcing
+//!     `src_len <= MAX_SRC_SIZE` and statically typing [`Level`]) instead of
+//!     upstream's `0`-return sentinel on invalid levels.
+//!   - [`DecodeConfig::max_output_size`] adds an explicit pre-allocation cap for
+//!     untrusted headers (not present in upstream's C++ API).
+//!   - [`unwrap_container_checked`] cross-checks that the `MSA7` container
+//!     version agrees with the inner 8-byte stream header format.
+//!
 //! # Example
 //!
 //! ```
@@ -281,14 +303,14 @@ pub fn unwrap_container_checked(src: &[u8]) -> Result<(ContainerHeader, Header, 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(u8)]
 pub enum Level {
-    /// Light level 1 (`light_blitz`): fastest greedy 1-slot hash encoder.
+    /// Light level 1 (`light_blitz`): fastest greedy 1-slot 6-byte hash encoder.
     L1 = 1,
-    /// Light level 2 (`light_swift`): fast 2-slot hash encoder.
+    /// Light level 2 (`light_swift`): fast dual-table (6-byte + 4-byte) hash encoder.
     L2 = 2,
-    /// Light level 3 (`light_loose`, default): 8-way SIMD-tagged row hash encoder.
+    /// Light level 3 (`light_loose`, default): 16-slot SIMD-tagged row hash encoder.
     #[default]
     L3 = 3,
-    /// Light level 4 (`light_keen`): hash-chain lazy encoder.
+    /// Light level 4 (`light_keen`): 20-slot ring-buffer bucket lazy encoder.
     L4 = 4,
     /// Light level 5 (`light_optimal`): SA-IS suffix-array optimal Light parser.
     L5 = 5,
@@ -296,9 +318,9 @@ pub enum Level {
     L6 = 6,
     /// Entropy level 11 (`entropy_fast`): fast 3/4/8-byte hash Entropy encoder.
     L11 = 11,
-    /// Entropy level 12 (`entropy_mid`): mid-tier hash + lookahead Entropy encoder.
+    /// Entropy level 12 (`entropy_mid`): mid-tier 3/4/8/16-byte hash + 2-arrival DP Entropy encoder.
     L12 = 12,
-    /// Entropy level 13 (`entropy_optimal`): SA-IS + DELTA stride-proposing optimal Entropy encoder.
+    /// Entropy level 13 (`entropy_optimal`): bounded binary-tree + DELTA stride-proposing optimal Entropy encoder.
     L13 = 13,
 }
 

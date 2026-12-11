@@ -3,6 +3,32 @@
 //! Available when the `alloc` feature is enabled (works under `#![no_std]`).
 //! Scalar oracle functions (`huffman`, `offset`, `transform`, `decode_scalar`)
 //! remain permanently callable for differential verification against optimized paths.
+//!
+//! # Upstream Compatibility
+//!
+//! Pinned upstream reference: `welcome-to-the-sunny-side/misa77` `0.9.0` (`8abad1d`,
+//! `src/format.h`, `src/entropy/`, `src/decompressor_zoo/entropy_safe_dimpl.h`, and
+//! `src/compressor_zoo/entropy_*_cimpl.h`).
+//!
+//! - **Exact wire & encoder parity:** Identical Entropy framing (small mode `<= 128` B;
+//!   80-byte `[32B prefix][48B suffix]` EOF trailer; 256 KiB blocks; modes `0..=4`
+//!   plain/SUB/DELTA/SUB+DELTA/stored; 4 KiB DELTA cells with strides `0..=32`;
+//!   10-stream coded blocks; 12-way 11-bit canonical Huffman with flat/sparse tables)
+//!   and **100% byte-for-byte identical** encoder output across `L11` (`fast`), `L12`
+//!   (`mid`), and `L13` (`optimal`) on all standard fixtures and Silesia files.
+//! - **Intentional safety, strictness & implementation divergences:**
+//!   - Pure `#![forbid(unsafe_code)]` / `#![no_std]` + `alloc`: replaces upstream's
+//!     `.S` assembly kernels, raw-pointer over-reads, `__builtin_prefetch`, and `libm`
+//!     `std::log2` with safe 128-round L1-tiled Huffman decoding, unified clamped
+//!     4-command batching, safe AVX2 offset-merge and strided-DELTA kernels (under
+//!     `feature = "simd"`), L11 ring-buffered read-burst cache warming (`PF_DIST` /
+//!     `PF_CHUNK`) + `LargeTables` specialization, L13 staggered DP lanes (`LANE_STAGGER`),
+//!     and pure-`core` `< 1 ULP` `log2_f64`.
+//!   - Permanent scalar semantic oracles ([`decode_scalar`], [`huffman::decode_scalar`],
+//!     [`offset::merge_offsets_scalar`], [`transform::delta_restore_block_scalar`]) are
+//!     retained for differential verification.
+//!   - Strictly rejects trailing input bytes in small mode (`n <= 128`,
+//!     [`crate::Error::TrailingInput`]), whereas upstream ignores them.
 
 pub mod decode;
 pub mod encode;

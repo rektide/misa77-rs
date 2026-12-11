@@ -4,6 +4,36 @@
 //! Codebooks A & S, and **Entropy** levels `11–13`), `.misa77` (`MSA7`) container
 //! framing, and zero-allocation incremental Heavy streaming ([`heavy::BlockState`]).
 //!
+//! # Upstream Compatibility
+//!
+//! Pinned upstream reference: C++ `welcome-to-the-sunny-side/misa77` `0.9.0` at commit
+//! `8abad1d7ef6ba3a2ebac0277654f512f3334e017`.
+//!
+//! **Parity:**
+//! - **Wire & container compatibility:** Full bidirectional compatibility across Light
+//!   (`flags = 0x00`), Heavy (`flags = 0x01` Codebook A and `0x05` Codebook S), Entropy
+//!   (`flags = 0x02`, modes `0..=4`), and `.misa77` (`MSA7`) containers (versions `1`,
+//!   `3`, `4`; retired version `2` rejected).
+//! - **Byte-identical encoding:** Levels `L1`–`L5`, `L11`–`L13`, and all multi-kilobyte
+//!   `L6` inputs produce byte-for-byte identical streams to upstream `8abad1d`. On the
+//!   256-byte `ramp256` fixture, `L6` emits a valid stream 2 bytes smaller (`117` B vs
+//!   upstream's `119` B) because Rust avoids an offset-`0` sentinel collision in upstream's
+//!   Codebook-S match-finder deduplication (see `heavy::encode`).
+//!
+//! **Intentional divergences:**
+//! - **Memory safety & `#![no_std]`:** Enforces `#![forbid(unsafe_code)]` and `#![no_std]`
+//!   across the entire crate (replacing upstream's raw-pointer over-reads, `.S` assembly
+//!   decode kernels, C++ multi-TU intrinsics, and `libm` `std::log2`).
+//! - **Typed errors & strict validation:** Returns `Result<_, Error>` with typed [`Error`]
+//!   and [`CorruptKind`] variants instead of upstream's `0`-return error sentinel (which
+//!   overlaps valid 0-byte streams). Strictly rejects trailing bytes past a valid stream
+//!   ([`Error::TrailingInput`]), unread Heavy block offset bytes, out-of-range Light match
+//!   codes (`0`, `30`, `31`), non-canonical header flag bits, and caller-capped
+//!   `DecodeConfig::max_output_size` before allocation.
+//! - **Sans-IO streaming & reusable workspaces:** Adds `heavy::BlockState` /
+//!   `heavy::StreamDecoder` incremental bounded-RAM Heavy streaming (and `io` streaming
+//!   adapters) plus reusable `Decoder` / `Encoder` workspaces not present in upstream `0.9.0`.
+//!
 //! # Feature Tiers
 //!
 //! By default the `std` feature is enabled (adding thin `io` helpers). Disable

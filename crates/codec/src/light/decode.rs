@@ -1,4 +1,17 @@
 //! Light format decoder (safe fast path, exact scalar semantic oracle, and stream inspection).
+//!
+//! # Upstream Compatibility
+//!
+//! Wire-compatible with upstream `light_safe_dimpl` and `light_safe_kernels` (`8abad1d`),
+//! with intentional safety and strictness divergences:
+//! - Replaces raw-pointer over-reads and x86-64/AArch64 `.S` assembly kernels with
+//!   `#![forbid(unsafe_code)]` fixed-window slicing: an 8-sequence short-literal loop
+//!   (`MAIN_SEQS = 8`) backed by a 256-byte `FAST_STEP` validation/advance LUT, an
+//!   adaptive 8-sequence inline extended-literal loop (`EXT_SEQS = 8`, `lit_len <= 32`),
+//!   a 4-sequence prefix/tail loop, and a permanent [`decode_scalar`] semantic oracle.
+//! - Strictly rejects out-of-range match codes (`raw_match` outside `1..=29`),
+//!   non-converging cursors (`front != back`), and trailing input bytes in small mode
+//!   (`Error::TrailingInput`).
 
 use crate::{
     copy::copy_match_non_overlapping,
@@ -161,6 +174,12 @@ pub struct LightStats {
 /// exact number of bytes written (`header.uncompressed_len`).
 ///
 /// Zero heap allocation (`#![no_std]` compatible).
+///
+/// # Upstream Compatibility
+///
+/// Wire-compatible with upstream `light_safe_dimpl` (`8abad1d`), while strictly
+/// rejecting out-of-range match codes (`0`, `30`, `31`), cursor non-convergence,
+/// and small-mode trailing bytes.
 pub fn decode_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
     decode_fast(src, dst)
 }
@@ -965,7 +984,13 @@ pub(crate) fn decode_fast_with_header(
 /// Exact scalar semantic oracle for Light decoding.
 ///
 /// Kept permanently as the reference specification for differential testing
-/// against future fixed-width/batched fast paths.
+/// against [`decode_fast`].
+///
+/// # Upstream Compatibility
+///
+/// Matches upstream `light_safe_dimpl` (`8abad1d`) on all valid Light streams;
+/// diverges only in strictly rejecting invalid match codes (`0`, `30`, `31`),
+/// cursor non-convergence (`front != back`), and small-mode trailing bytes.
 pub fn decode_scalar(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
     crate::zone!("light.decode");
     let hdr = Header::parse(src)?;

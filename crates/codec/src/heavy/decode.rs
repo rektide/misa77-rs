@@ -1,4 +1,20 @@
 //! Heavy format decoder (safe batched fast path, exact scalar semantic oracle, and stream inspection).
+//!
+//! # Upstream Compatibility
+//!
+//! Wire-compatible with upstream `heavy_safe_dimpl` and `heavy_safe_kernels` (`8abad1d`),
+//! with intentional safety, strictness, and streaming divergences:
+//! - Replaces hand-written `.S` assembly kernels with `#![forbid(unsafe_code)]`
+//!   compile-time packed 64-bit tables (`PACK_A` / `PACK_S`), a 4-small-token fixed-window
+//!   batch loop (`GROUP_TOKS = 4`), call-free inline `split_at_mut` 64B/128B big-token
+//!   copies (`copy_big_match_fast`), optional single-dispatch `fearless_simd` copies, and
+//!   a permanent [`decode_scalar`] oracle.
+//! - Shares the hot block kernel via `const RESUMABLE: bool` with [`crate::heavy::BlockState`]
+//!   so intra-block slab pausing compiles away to zero overhead on whole-slice [`decode_into`].
+//! - Strictly rejects unread block offset bytes (`op != op_end` ->
+//!   [`CorruptKind::UnusedBlockBytes`]) and trailing bytes after the final block or small
+//!   payload ([`Error::TrailingInput`]); upstream checks only `op > op_end` and ignores
+//!   trailing input bytes.
 
 use crate::{
     codebook::{
@@ -904,8 +920,14 @@ pub(crate) fn decode_fast_block_chunk<const IS_TABLE_S: bool>(
 /// Uses compile-time packed 64-bit lookup tables (`PACK_A` / `PACK_S`), a
 /// single-dispatch runtime SIMD kernel (`fearless_simd::dispatch!` when
 /// `feature = "simd"` is enabled), a 4-small-token single-budget hot loop with
-/// call-free inline 2x32B/4x32B big-token copies, a 1-token fast tail, and an
-/// exact checked fallback before the first distance or at stream tails.
+/// call-free inline `split_at_mut` 2x32B/4x32B big-token copies, a 1-token fast
+/// tail, and an exact checked fallback before the first distance or at stream tails.
+///
+/// # Upstream Compatibility
+///
+/// Wire-compatible with upstream `heavy_safe_dimpl` (`8abad1d`), while strictly
+/// rejecting unread block offset bytes ([`CorruptKind::UnusedBlockBytes`]) and
+/// trailing input bytes ([`Error::TrailingInput`]).
 pub fn decode_fast(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
     crate::zone!("heavy.decode");
     let hdr = Header::parse(src)?;

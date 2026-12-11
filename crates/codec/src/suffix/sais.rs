@@ -3,6 +3,17 @@
 //!
 //! Designed to be reused across blocks and calls by both Light L5 (`light_optimal`)
 //! and Heavy L6 (`heavy_optimal`) with zero per-block heap reallocation once warmed.
+//!
+//! # Upstream Compatibility
+//!
+//! Produces identical suffix arrays and inverse rank arrays to upstream `sais_chan`
+//! (`8abad1d`). Intentional implementation divergences:
+//! - Specializes the top-level byte pass directly on `&[u8]` with compact `u16`
+//!   `(byte << 1) | type` storage (`st16`) and stack `[u32; 257]` bucket cursors
+//!   (upstream widens `uint8_t` inputs into `std::vector<int32_t> s32` and uses
+//!   32-bit `st_pool` entries at every level).
+//! - Omits upstream's `__builtin_prefetch` (`pd = 64`, `pd2 = 5`) hints to uphold
+//!   `#![forbid(unsafe_code)]` and `#![no_std]`.
 
 use alloc::vec::Vec;
 

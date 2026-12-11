@@ -4,6 +4,12 @@
 //! `--no-default-features` / `#![no_std]`). They are shared across bounded-memory
 //! streaming state machines such as [`crate::heavy::BlockState`] and
 //! `heavy::StreamDecoder` (`#[cfg(feature = "alloc")]`).
+//!
+//! # Upstream Compatibility
+//!
+//! Pure Rust extension not present in upstream C++ `misa77` `0.9.0` (`8abad1d`),
+//! whose library API is strictly whole-buffer slice-to-slice. Consumes standard
+//! upstream wire streams without any framing modifications.
 
 /// Configuration for bounded-memory windowed streaming decoders.
 ///

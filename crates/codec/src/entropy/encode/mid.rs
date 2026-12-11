@@ -7,6 +7,18 @@
 //! and back-extension, 2-arrival repeat-distance-aware DP with 8-lane length cost
 //! relaxation (scalar and `fearless_simd`, 100% byte-identical), and the shared
 //! [`EntropyBlockCoder`](crate::entropy::writer::EntropyBlockCoder).
+//!
+//! # Upstream Compatibility
+//!
+//! Produces **100% byte-for-byte identical** streams to upstream `entropy_mid_cimpl`
+//! (`8abad1d`) on all standard fixtures and Silesia files.
+//!
+//! Implementation divergences:
+//! - Replaces C++ multi-TU intrinsics and `__builtin_prefetch` with safe batched
+//!   table lookups (`TABLE_BATCH = 32`), staggered DP lanes (`DP_STAGGER = 168`) to
+//!   avoid L1 set-aliasing across arrival arrays, single-entry `fearless_simd` 8-lane
+//!   relaxation, and reusable `MidScratch` inside [`EntropyEncodeScratch`].
+//! - Retains [`encode_l12_scalar`] as a permanent scalar reference oracle.
 
 use alloc::vec::Vec;
 

@@ -1,7 +1,23 @@
 //! Safe `fearless_simd` kernels (`#![forbid(unsafe_code)]`, `#![no_std]` compatible).
 //!
-//! Runtime ISA dispatch happens ONCE at the encoder entry point via
+//! Runtime ISA dispatch happens ONCE at the encoder/decoder entry point via
 //! `fearless_simd::dispatch!`, never per row or per candidate.
+//!
+//! # Upstream Compatibility
+//!
+//! Replaces upstream `misa77` `0.9.0` (`8abad1d`) multi-TU C++ ISA dispatch
+//! (`src/isa/target_{avx2,sse2,neon,portable}.cpp`, link-order-sensitive `-mavx2`
+//! compilation units, and hand-written x86-64/AArch64 `.S` decode kernels) with a
+//! single `#![forbid(unsafe_code)]` Rust crate using `fearless_simd` runtime dispatch
+//! (`Avx2` / `Sse4_2` / `Neon` / fallback):
+//! - **Parity:** Every SIMD kernel is verified bit-for-bit identical against its
+//!   permanent scalar oracle (`light::row_mask_scalar`, `entropy::offset::merge_offsets_scalar`,
+//!   `entropy::transform::delta_restore_block_scalar`, `entropy::huffman::decode_scalar`,
+//!   and scalar `encode_l*_scalar` entry points).
+//! - **Build & portability divergence:** Safe to compile with LTO and requires no
+//!   assembler or platform-specific link ordering; works across x86-64, AArch64, and
+//!   portable fallback targets (paired with `std` for runtime CPU detection, or
+//!   `fearless_simd/libm` in `#![no_std]` builds).
 
 #[cfg(feature = "alloc")]
 use fearless_simd::{Level, dispatch, u32x4};

@@ -6,6 +6,14 @@
 //!   9-byte header (`[u24 tok_cnt][u24 off_cnt][u24 lit_cnt]`) and three forward streams
 //!   (`cmd`, `off`, `lit`). Any remaining bytes in `lit` after all commands are trailing
 //!   literals for that block. Across the whole stream, every token must end at `<= n - 32`.
+//!
+//! # Upstream Compatibility
+//!
+//! Emits exact upstream `misa77` `0.9.0` (`8abad1d`, `src/format.h`) Heavy wire framing,
+//! including [`CODEBOOK_S_LIM`] (`256 KiB`), 9-byte block headers, and cross-block repeat
+//! carry. Exposing the wire writer as a standalone `#![no_std]`, zero-allocation public
+//! API is a Rust modularization extension (upstream inlines emission inside
+//! `heavy_optimal_cimpl.h`).
 
 use crate::{
     codebook::{DecodeTables, HEAVY_BIG_FLAG, tables_for},

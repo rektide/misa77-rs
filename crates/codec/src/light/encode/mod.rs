@@ -1,4 +1,19 @@
 //! Light format encoders (levels 1–5) and shared reusable scratch workspace.
+//!
+//! # Upstream Compatibility
+//!
+//! All five encoders (`L1` [`encode_l1`], `L2` [`encode_l2`], `L3` [`encode_l3`],
+//! `L4` [`encode_l4`], and `L5` [`encode_l5`]) produce **100% byte-for-byte identical**
+//! streams to upstream `misa77` `0.9.0` (`8abad1d`, `src/compressor_zoo/light_*_cimpl.h`)
+//! across both scalar and `simd` builds.
+//!
+//! Intentional implementation divergences:
+//! - Pure `#![forbid(unsafe_code)]` and `#![no_std]` + `alloc`.
+//! - [`EncodeScratch`] retains hash tables and `L5`'s SA-IS/DP workspace across calls
+//!   (upstream allocates fresh tables per `misa77::compress` call).
+//! - Each level retains a permanent `encode_l*_scalar` entry point for scalar-vs-SIMD
+//!   byte-identity verification, with single-entry `fearless_simd` dispatch when
+//!   `feature = "simd"` is enabled.
 
 use alloc::{boxed::Box, vec::Vec};
 

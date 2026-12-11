@@ -1,4 +1,18 @@
 //! Offset-width flag validation and multi-plane offset merging for the Entropy format.
+//!
+//! # Upstream Compatibility
+//!
+//! Matches upstream `misa77` `0.9.0` (`8abad1d`, `src/decompressor_zoo/entropy_safe_dimpl.h`
+//! and `entropy_safe_kernels`) on `f1`/`f2` padding-bit and popcount validation, `N`-command
+//! counting (`cmd >= 131`), and exact 1/2/3-byte offset plane reconstruction.
+//!
+//! Implementation divergences:
+//! - Stores positive distances `v + MIN_DIS` as `u32` (upstream stores negated `int32_t`
+//!   offsets `-(v + min_dis)` for pointer arithmetic in C++/`.S`).
+//! - Replaces upstream's `.S` assembly offset-merge kernels with a portable expand-table
+//!   fast path ([`merge_offsets_portable_with_scratch`]), a safe x86-64 AVX2 kernel
+//!   (`simd::merge_offsets_with_scratch` under `feature = "simd"`), and the permanent
+//!   [`merge_offsets_scalar`] semantic oracle.
 
 use crate::{
     codebook::ENTROPY_FIRST_NEW,

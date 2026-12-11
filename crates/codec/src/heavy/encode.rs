@@ -1,5 +1,34 @@
 //! Level-6 Heavy encoder (`heavy_optimal`), ported faithfully from upstream
 //! `src/compressor_zoo/heavy_optimal_cimpl.h` under `#![forbid(unsafe_code)]`.
+//!
+//! # Upstream Compatibility
+//!
+//! Pinned upstream reference: `welcome-to-the-sunny-side/misa77` `0.9.0` (`8abad1d`).
+//!
+//! - **Exact wire & multi-KB byte-identity parity:** Identical 1 MiB SA-IS segments,
+//!   256 KiB parse/wire blocks, Codebook S (`<= 256 KiB`) vs Codebook A (`> 256 KiB`)
+//!   selection, `1/256`-byte fixed-point DP cost model (`UNIT = 256`, `TOKEN_COST = 257`,
+//!   `NEAR_DIS = 64`, `NEAR_COST = 512`), cross-block repeat carry, and shift-dominance
+//!   pruning. Produces **100% byte-for-byte identical** streams to upstream `8abad1d` on
+//!   every multi-kilobyte standard and Silesia file tested.
+//! - **Known `ramp256` divergence (`117` B vs upstream `119` B):**
+//!   In upstream `heavy_optimal_cimpl.h`, absent suffix-array neighbors (`q[j] < 0`,
+//!   including the inactive `F` window under Codebook S) store `pos[j] = 0` with
+//!   `len[j] = 0`. When a real neighbor in an active window (`N` or `S`) lies at file
+//!   offset `0`, upstream's position-deduplication loop (`while (t < j and pos[t] != pos[j])`)
+//!   collides with `pos[0] == 0` and reuses `len[0] = 0` instead of measuring the match.
+//!   This encoder marks absent neighbors with `NONE_RANK` (`usize::MAX`) and deduplicates
+//!   by suffix-array rank, properly finding the offset-`0` match at `p = 64` on 256-byte
+//!   `ramp256` and producing a valid, upstream-decodable stream 2 bytes smaller
+//!   (`117` B vs upstream's `119` B).
+//! - **Implementation divergences:**
+//!   - Uses reusable `#![no_std]` + `alloc` [`SaisScratch`] with a compact `u16` top-level
+//!     `(byte << 1) | type` pass (`st16`) instead of upstream's `int32_t`-widened `sais_chan`.
+//!   - Packs all three windows' 3-level live rank bitsets (`F`, `N`, `S`) into an
+//!     interleaved cache-line-friendly `MultiLiveSet` (vs upstream's three separate
+//!     `liveset` structs) and aligns DP `MatchLenEntry` rows to 64 bytes.
+//!   - Retains [`encode_l6_scalar`] alongside runtime-dispatched `fearless_simd`
+//!     [`encode_l6`] (guaranteed scalar-vs-SIMD byte-identical).
 
 use alloc::vec::Vec;
 

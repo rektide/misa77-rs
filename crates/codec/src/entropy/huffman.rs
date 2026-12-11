@@ -7,6 +7,20 @@
 //! is decoded from bit string `j % 12`. Bits are stored LSB-first within each byte, and
 //! each canonical codeword's MSB is transmitted first (so low-bit table lookup uses
 //! bit-reversed codes).
+//!
+//! # Upstream Compatibility
+//!
+//! Wire-compatible with upstream `src/entropy/huffman_decoder.h` (`8abad1d`), matching
+//! `MAX_CODE_LEN = 11`, `PAYLOAD_SPLIT = 12`, flat (`0`) and sparse (`1`) table formats,
+//! singleton length-1 validation, Kraft-sum checks, and bit-63 marker refills.
+//!
+//! Implementation divergences:
+//! - Replaces upstream's hand-written x86-64/AArch64 `.S` Huffman kernels with a safe
+//!   128-round L1-tiled two-pass (6 + 6 bit-string) loop (`TILE_ROUNDS = 128`) keeping
+//!   all 6 active bit buffers register-resident under `#![forbid(unsafe_code)]`, with an
+//!   x86-64 BMI1/BMI2/LZCNT-targeted specialization under `feature = "simd"`.
+//! - Retains [`build_table_scalar`], [`decode_streams_scalar`], and [`decode_scalar`]
+//!   permanently as exact semantic oracles.
 
 use crate::error::{CorruptKind, Error};
 
