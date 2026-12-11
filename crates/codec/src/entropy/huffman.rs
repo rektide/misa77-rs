@@ -39,9 +39,9 @@ const ROUND_SIZE: usize = SYMBOLS_PER_REFILL * PAYLOAD_SPLIT;
 /// Maximum bytes a bit-string cursor advances on a 5-symbol refill (`(7 + 55) >> 3 = 7`).
 const MAX_REFILL_ADVANCE: usize = 7;
 /// Bit-63 sentinel marker: `leading_zeros(bits)` equals bits consumed since `p`.
-const MARKER: u64 = 1u64 << 63;
+pub(crate) const MARKER: u64 = 1u64 << 63;
 /// Index mask for 11-bit direct lookup.
-const TABLE_MASK: u64 = (TABLE_SIZE - 1) as u64;
+pub(crate) const TABLE_MASK: u64 = (TABLE_SIZE - 1) as u64;
 
 /// Reusable 11-bit direct Huffman lookup table (`entry = (symbol << 8) | code_len`).
 #[derive(Clone, Debug)]
@@ -439,97 +439,113 @@ fn load_checked_u64(bytes: &[u8], off: usize) -> u64 {
 }
 
 #[inline(always)]
-pub(crate) fn decode_rounds_interleaved_body(
+pub(crate) fn decode_rounds_interleaved_body<const USE_ANDN: bool>(
     work: &mut [u8],
     payload: &[u8],
     entries: &[u16; TABLE_SIZE],
     p: &mut [usize; PAYLOAD_SPLIT],
     bits: &mut [u64; PAYLOAD_SPLIT],
+    not_mask: u64,
+    marker: u64,
 ) {
-    debug_assert!(payload.len() >= 8);
-    let p_lim = payload.len() - 8;
+    let Some(p_lim) = payload.len().checked_sub(8) else {
+        return;
+    };
+    // Prove `!not_mask <= TABLE_MASK` to LLVM so `entries[(b & !not_mask) as usize]`
+    // elides all 60 bounds checks while still lowering to 1-uop BMI1 `andn`.
+    if USE_ANDN && (not_mask | TABLE_MASK) != u64::MAX {
+        return;
+    }
 
-    macro_rules! load8_clamped {
-        ($off:expr) => {{
-            debug_assert!($off <= p_lim);
-            let off = $off.min(p_lim);
-            let arr: [u8; 8] = payload[off..off + 8].try_into().unwrap();
-            u64::from_le_bytes(arr)
+    let mut p_loc = *p;
+    let mut b_loc = *bits;
+
+    macro_rules! idx_of {
+        ($b:expr) => {
+            if USE_ANDN {
+                (($b) & !not_mask) as usize
+            } else {
+                (($b) & TABLE_MASK) as usize
+            }
+        };
+    }
+
+    macro_rules! refill_reg {
+        ($idx:expr, $b:expr) => {{
+            let lz = $b.leading_zeros() as usize;
+            let pk = (p_loc[$idx] + (lz >> 3)).min(p_lim);
+            p_loc[$idx] = pk;
+            let arr: [u8; 8] = payload[pk..pk + 8].try_into().unwrap();
+            let mk = if USE_ANDN { marker } else { MARKER };
+            $b = (u64::from_le_bytes(arr) | mk) >> (lz & 7);
         }};
     }
 
-    macro_rules! decode_group6 {
-        ($chunk:expr, $g:literal) => {{
-            let mut b0 = bits[$g];
-            let mut b1 = bits[$g + 1];
-            let mut b2 = bits[$g + 2];
-            let mut b3 = bits[$g + 3];
-            let mut b4 = bits[$g + 4];
-            let mut b5 = bits[$g + 5];
+    macro_rules! run_tile_half {
+        ($tile:expr, $g:literal, $last_overlap:expr) => {{
+            let mut b0 = b_loc[$g];
+            let mut b1 = b_loc[$g + 1];
+            let mut b2 = b_loc[$g + 2];
+            let mut b3 = b_loc[$g + 3];
+            let mut b4 = b_loc[$g + 4];
+            let mut b5 = b_loc[$g + 5];
 
-            for r in 0..SYMBOLS_PER_REFILL {
-                let base = ROUND_SIZE - 1 - (r * PAYLOAD_SPLIT + $g);
-                let e0 = entries[(b0 & TABLE_MASK) as usize];
-                let e1 = entries[(b1 & TABLE_MASK) as usize];
-                let e2 = entries[(b2 & TABLE_MASK) as usize];
-                let e3 = entries[(b3 & TABLE_MASK) as usize];
-                let e4 = entries[(b4 & TABLE_MASK) as usize];
-                let e5 = entries[(b5 & TABLE_MASK) as usize];
+            for chunk in $tile.iter_mut().rev() {
+                for r in 0..SYMBOLS_PER_REFILL {
+                    let base = ROUND_SIZE - 1 - (r * PAYLOAD_SPLIT + $g);
+                    let e0 = entries[idx_of!(b0)];
+                    let e1 = entries[idx_of!(b1)];
+                    let e2 = entries[idx_of!(b2)];
+                    let e3 = entries[idx_of!(b3)];
+                    let e4 = entries[idx_of!(b4)];
+                    let e5 = entries[idx_of!(b5)];
 
-                // Every valid table entry has `code_len in 1..=11`, so bits 4..8 are 0
-                // and `e & 0x3F == e & 0x0F`, letting x86-64 elide the shift-count mask.
-                b0 >>= e0 & 0x3F;
-                b1 >>= e1 & 0x3F;
-                b2 >>= e2 & 0x3F;
-                b3 >>= e3 & 0x3F;
-                b4 >>= e4 & 0x3F;
-                b5 >>= e5 & 0x3F;
+                    b0 >>= e0 & 0x3F;
+                    b1 >>= e1 & 0x3F;
+                    b2 >>= e2 & 0x3F;
+                    b3 >>= e3 & 0x3F;
+                    b4 >>= e4 & 0x3F;
+                    b5 >>= e5 & 0x3F;
 
-                // Overlapping 2-byte stores for the first 5 streams write `(len, sym)` in LE
-                // order so `sym` lands at `base - k` and `len` lands on `base - k - 1`, which
-                // is immediately overwritten by the next stream.
-                $chunk[base - 1..base + 1].copy_from_slice(&e0.to_le_bytes());
-                $chunk[base - 2..base].copy_from_slice(&e1.to_le_bytes());
-                $chunk[base - 3..base - 1].copy_from_slice(&e2.to_le_bytes());
-                $chunk[base - 4..base - 2].copy_from_slice(&e3.to_le_bytes());
-                $chunk[base - 5..base - 3].copy_from_slice(&e4.to_le_bytes());
-                $chunk[base - 5] = (e5 >> 8) as u8;
+                    chunk[base - 1..base + 1].copy_from_slice(&e0.to_le_bytes());
+                    chunk[base - 2..base].copy_from_slice(&e1.to_le_bytes());
+                    chunk[base - 3..base - 1].copy_from_slice(&e2.to_le_bytes());
+                    chunk[base - 4..base - 2].copy_from_slice(&e3.to_le_bytes());
+                    chunk[base - 5..base - 3].copy_from_slice(&e4.to_le_bytes());
+                    if $last_overlap {
+                        chunk[base - 6..base - 4].copy_from_slice(&e5.to_le_bytes());
+                    } else {
+                        chunk[base - 5] = (e5 >> 8) as u8;
+                    }
+                }
+
+                refill_reg!($g, b0);
+                refill_reg!($g + 1, b1);
+                refill_reg!($g + 2, b2);
+                refill_reg!($g + 3, b3);
+                refill_reg!($g + 4, b4);
+                refill_reg!($g + 5, b5);
             }
 
-            let lz0 = b0.leading_zeros() as usize;
-            let lz1 = b1.leading_zeros() as usize;
-            let lz2 = b2.leading_zeros() as usize;
-            let lz3 = b3.leading_zeros() as usize;
-            let lz4 = b4.leading_zeros() as usize;
-            let lz5 = b5.leading_zeros() as usize;
-
-            let p0 = p[$g] + (lz0 >> 3);
-            let p1 = p[$g + 1] + (lz1 >> 3);
-            let p2 = p[$g + 2] + (lz2 >> 3);
-            let p3 = p[$g + 3] + (lz3 >> 3);
-            let p4 = p[$g + 4] + (lz4 >> 3);
-            let p5 = p[$g + 5] + (lz5 >> 3);
-
-            p[$g] = p0;
-            p[$g + 1] = p1;
-            p[$g + 2] = p2;
-            p[$g + 3] = p3;
-            p[$g + 4] = p4;
-            p[$g + 5] = p5;
-
-            bits[$g] = (load8_clamped!(p0) | MARKER) >> (lz0 & 7);
-            bits[$g + 1] = (load8_clamped!(p1) | MARKER) >> (lz1 & 7);
-            bits[$g + 2] = (load8_clamped!(p2) | MARKER) >> (lz2 & 7);
-            bits[$g + 3] = (load8_clamped!(p3) | MARKER) >> (lz3 & 7);
-            bits[$g + 4] = (load8_clamped!(p4) | MARKER) >> (lz4 & 7);
-            bits[$g + 5] = (load8_clamped!(p5) | MARKER) >> (lz5 & 7);
+            b_loc[$g] = b0;
+            b_loc[$g + 1] = b1;
+            b_loc[$g + 2] = b2;
+            b_loc[$g + 3] = b3;
+            b_loc[$g + 4] = b4;
+            b_loc[$g + 5] = b5;
         }};
     }
 
-    for chunk in work.as_chunks_mut::<ROUND_SIZE>().0.iter_mut().rev() {
-        decode_group6!(chunk, 0);
-        decode_group6!(chunk, 6);
+    // Process L1-resident tiles of 128 rounds (7.5 KiB) in two independent 6-stream
+    // passes so all 6 bit buffers remain permanently register-resident across the tile.
+    const TILE_ROUNDS: usize = 128;
+    for tile in work.as_chunks_mut::<ROUND_SIZE>().0.rchunks_mut(TILE_ROUNDS) {
+        run_tile_half!(tile, 0, true);
+        run_tile_half!(tile, 6, false);
     }
+
+    *p = p_loc;
+    *bits = b_loc;
 }
 
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
@@ -541,7 +557,7 @@ fn decode_rounds_interleaved_portable(
     p: &mut [usize; PAYLOAD_SPLIT],
     bits: &mut [u64; PAYLOAD_SPLIT],
 ) {
-    decode_rounds_interleaved_body(work, payload, entries, p, bits);
+    decode_rounds_interleaved_body::<false>(work, payload, entries, p, bits, !TABLE_MASK, MARKER);
 }
 
 #[inline]
@@ -863,7 +879,10 @@ mod tests {
         };
 
         let mut seed = 0xCAFE_BABEu32;
-        for &n in &[1usize, 5, 11, 12, 13, 59, 60, 61, 119, 120, 121, 359, 360, 1024] {
+        for &n in &[
+            1usize, 5, 11, 12, 13, 59, 60, 61, 119, 120, 121, 359, 360, 1024, 7679, 7680, 7681,
+            7740, 15_421,
+        ] {
             let mut plain = Vec::with_capacity(n);
             for _ in 0..n {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

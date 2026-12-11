@@ -19,31 +19,30 @@ pub fn flags_ok(flags: &[u8], bits: usize, ones: usize) -> bool {
     if (bits & 7) != 0 && (flags[expected_bytes - 1] >> (bits & 7)) != 0 {
         return false;
     }
-    let mut total = 0usize;
-    let mut i = 0usize;
-    while i + 8 <= flags.len() {
-        let word = u64::from_le_bytes([
-            flags[i],
-            flags[i + 1],
-            flags[i + 2],
-            flags[i + 3],
-            flags[i + 4],
-            flags[i + 5],
-            flags[i + 6],
-            flags[i + 7],
-        ]);
-        total += word.count_ones() as usize;
-        i += 8;
-    }
-    for &b in &flags[i..] {
-        total += b.count_ones() as usize;
-    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    let total = crate::simd::popcount_bytes(flags);
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    let total = popcount_bytes_portable(flags);
     total == ones
 }
 
-/// Count commands of kind `N` (`cmd >= ENTROPY_FIRST_NEW`) in `cmds`.
-#[must_use]
-pub fn count_new_commands(cmds: &[u8]) -> usize {
+/// Portable byte-slice popcount using 8-byte chunks.
+#[inline]
+pub(crate) fn popcount_bytes_portable(bytes: &[u8]) -> usize {
+    let mut total = 0usize;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        total += u64::from_le_bytes(*chunk).count_ones() as usize;
+    }
+    for &b in rem {
+        total += b.count_ones() as usize;
+    }
+    total
+}
+
+/// Portable command count of kind `N` (`cmd >= ENTROPY_FIRST_NEW`) in `cmds`.
+#[inline]
+pub(crate) fn count_new_commands_portable(cmds: &[u8]) -> usize {
     let threshold = ENTROPY_FIRST_NEW as u8;
     let mut total = 0usize;
     for chunk in cmds.chunks(128) {
@@ -54,6 +53,19 @@ pub fn count_new_commands(cmds: &[u8]) -> usize {
         total += part as usize;
     }
     total
+}
+
+/// Count commands of kind `N` (`cmd >= ENTROPY_FIRST_NEW`) in `cmds`.
+#[must_use]
+pub fn count_new_commands(cmds: &[u8]) -> usize {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        crate::simd::count_new_commands(cmds)
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    {
+        count_new_commands_portable(cmds)
+    }
 }
 
 /// Exact scalar oracle merging split 1/2/3-byte offset planes using LSB-first `f1`/`f2` flags.

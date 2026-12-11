@@ -1180,6 +1180,240 @@ mod offset_merge {
 
     #[cfg(target_arch = "x86_64")]
     fearless_simd::kernel!(
+        /// AVX2 Pass 1 helper: weave 2B and 3B offset planes into 3 contiguous wide byte planes.
+        #[allow(clippy::too_many_arguments)]
+        #[inline(never)]
+        fn merge_wide_planes_avx2(
+            _simd: Avx2,
+            o2l: &[u8],
+            o2h: &[u8],
+            o3l: &[u8],
+            o3m: &[u8],
+            o3h: &[u8],
+            f2: &[u8],
+            tmp_l: &mut [u8],
+            tmp_m: &mut [u8],
+            tmp_h: &mut [u8],
+        ) -> (usize, usize, usize) {
+            use core::arch::x86_64::{
+                _mm_cvtsi64_si128, _mm_cvtsi128_si64, _mm_or_si128, _mm_shuffle_epi8,
+            };
+
+            let mut w = 0usize;
+            let mut i2 = 0usize;
+            let mut i3 = 0usize;
+            if o2l.len() >= 8
+                && o2h.len() == o2l.len()
+                && o3l.len() >= 8
+                && o3m.len() == o3l.len()
+                && o3h.len() == o3l.len()
+            {
+                let o2_lim = o2l.len() - 8;
+                let o3_lim = o3l.len() - 8;
+                let n8 = (tmp_l.len() / 8).min(f2.len());
+                for (((&fb, tl), tm), th) in f2[..n8]
+                    .iter()
+                    .zip(tmp_l.as_chunks_mut::<8>().0.iter_mut())
+                    .zip(tmp_m.as_chunks_mut::<8>().0.iter_mut())
+                    .zip(tmp_h.as_chunks_mut::<8>().0.iter_mut())
+                {
+                    if i2 > o2_lim || i3 > o3_lim {
+                        break;
+                    }
+                    let f = fb as usize;
+                    let ones = EXPAND_AVX2.cnt[f] as usize;
+                    let m3 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
+                    let m2 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
+
+                    let v2l = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o2l[i2..i2 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v2h = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o2h[i2..i2 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v3l = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o3l[i3..i3 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v3m = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o3m[i3..i3 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v3h = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o3h[i3..i3 + 8].try_into().unwrap()) as i64,
+                    );
+
+                    let bl = _mm_or_si128(_mm_shuffle_epi8(v2l, m2), _mm_shuffle_epi8(v3l, m3));
+                    let bm = _mm_or_si128(_mm_shuffle_epi8(v2h, m2), _mm_shuffle_epi8(v3m, m3));
+                    let bh = _mm_shuffle_epi8(v3h, m3);
+
+                    *tl = (_mm_cvtsi128_si64(bl) as u64).to_le_bytes();
+                    *tm = (_mm_cvtsi128_si64(bm) as u64).to_le_bytes();
+                    *th = (_mm_cvtsi128_si64(bh) as u64).to_le_bytes();
+
+                    i2 += 8 - ones;
+                    i3 += ones;
+                    w += 8;
+                }
+            }
+            (w, i2, i3)
+        }
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    fearless_simd::kernel!(
+        /// AVX2 Pass 2 helper: weave 1B plane with wide 3-byte planes directly into `out`.
+        ///
+        /// Isolated from cold safe-load tail loops so `mv` (running max `ymm`) never spills.
+        #[allow(clippy::too_many_arguments)]
+        #[inline(never)]
+        fn merge_1_wide3_avx2(
+            simd: Avx2,
+            o1: &[u8],
+            wl: &[u8],
+            wm: &[u8],
+            wh: &[u8],
+            f1: &[u8],
+            out: &mut [u32],
+        ) -> (usize, usize, usize, u32) {
+            use core::arch::x86_64::{
+                _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_max_epu32, _mm_or_si128,
+                _mm_shuffle_epi8, _mm_shuffle_epi32, _mm256_add_epi32, _mm256_castsi256_si128,
+                _mm256_cvtepu8_epi32, _mm256_extracti128_si256, _mm256_max_epu32, _mm256_or_si256,
+                _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_epi32,
+            };
+
+            let mut i = 0usize;
+            let mut i1 = 0usize;
+            let mut iw = 0usize;
+            let mut mv = _mm256_setzero_si256();
+            if o1.len() >= 8 && wl.len() >= 8 && wm.len() == wl.len() && wh.len() == wl.len() {
+                let o1_lim = o1.len() - 8;
+                let w_lim = wl.len() - 8;
+                let n8 = (out.len() / 8).min(f1.len());
+                let min_dis_v = _mm256_set1_epi32(MIN_DIS as i32);
+                for (&fb, dst8) in f1[..n8].iter().zip(out.as_chunks_mut::<8>().0.iter_mut()) {
+                    if i1 > o1_lim || iw > w_lim {
+                        break;
+                    }
+                    let f = fb as usize;
+                    let ones = EXPAND_AVX2.cnt[f] as usize;
+                    let m_w = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
+                    let m_o1 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
+
+                    let v_o1 = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o1[i1..i1 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v_wl = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(wl[iw..iw + 8].try_into().unwrap()) as i64,
+                    );
+                    let v_wm = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(wm[iw..iw + 8].try_into().unwrap()) as i64,
+                    );
+                    let v_wh = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(wh[iw..iw + 8].try_into().unwrap()) as i64,
+                    );
+
+                    let b0 =
+                        _mm_or_si128(_mm_shuffle_epi8(v_o1, m_o1), _mm_shuffle_epi8(v_wl, m_w));
+                    let b1 = _mm_shuffle_epi8(v_wm, m_w);
+                    let b2 = _mm_shuffle_epi8(v_wh, m_w);
+
+                    let d0 = _mm256_cvtepu8_epi32(b0);
+                    let d1 = _mm256_slli_epi32::<8>(_mm256_cvtepu8_epi32(b1));
+                    let d2 = _mm256_slli_epi32::<16>(_mm256_cvtepu8_epi32(b2));
+                    let dist =
+                        _mm256_add_epi32(_mm256_or_si256(_mm256_or_si256(d0, d1), d2), min_dis_v);
+                    mv = _mm256_max_epu32(mv, dist);
+                    let out_v: u32x8<_> = dist.simd_into(simd);
+                    *dst8 = out_v.into();
+
+                    i1 += 8 - ones;
+                    iw += ones;
+                    i += 8;
+                }
+            }
+            let hi = _mm256_extracti128_si256::<1>(mv);
+            let m = _mm_max_epu32(_mm256_castsi256_si128(mv), hi);
+            let m = _mm_max_epu32(m, _mm_shuffle_epi32::<0x4E>(m));
+            let m = _mm_max_epu32(m, _mm_shuffle_epi32::<0xB1>(m));
+            (i, i1, iw, _mm_cvtsi128_si32(m) as u32)
+        }
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    fearless_simd::kernel!(
+        /// AVX2 1B+2B fast helper: weave 1B and 2B planes directly into `out`.
+        #[allow(clippy::too_many_arguments)]
+        #[inline(never)]
+        fn merge_1_wide2_avx2(
+            simd: Avx2,
+            o1: &[u8],
+            o2l: &[u8],
+            o2h: &[u8],
+            f1: &[u8],
+            out: &mut [u32],
+        ) -> (usize, usize, usize, u32) {
+            use core::arch::x86_64::{
+                _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_max_epu32, _mm_or_si128,
+                _mm_shuffle_epi8, _mm_shuffle_epi32, _mm256_add_epi32, _mm256_castsi256_si128,
+                _mm256_cvtepu8_epi32, _mm256_extracti128_si256, _mm256_max_epu32, _mm256_or_si256,
+                _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_epi32,
+            };
+
+            let mut i = 0usize;
+            let mut i1 = 0usize;
+            let mut i2 = 0usize;
+            let mut mv = _mm256_setzero_si256();
+            if o1.len() >= 8 && o2l.len() >= 8 && o2h.len() == o2l.len() {
+                let o1_lim = o1.len() - 8;
+                let o2_lim = o2l.len() - 8;
+                let n8 = (out.len() / 8).min(f1.len());
+                let min_dis_v = _mm256_set1_epi32(MIN_DIS as i32);
+                for (&fb, dst8) in f1[..n8].iter().zip(out.as_chunks_mut::<8>().0.iter_mut()) {
+                    if i1 > o1_lim || i2 > o2_lim {
+                        break;
+                    }
+                    let f = fb as usize;
+                    let ones = EXPAND_AVX2.cnt[f] as usize;
+                    let m_wide = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
+                    let m_o1 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
+
+                    let v_o1 = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o1[i1..i1 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v_o2l = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o2l[i2..i2 + 8].try_into().unwrap()) as i64,
+                    );
+                    let v_o2h = _mm_cvtsi64_si128(
+                        u64::from_le_bytes(o2h[i2..i2 + 8].try_into().unwrap()) as i64,
+                    );
+
+                    let lo_b = _mm_or_si128(
+                        _mm_shuffle_epi8(v_o1, m_o1),
+                        _mm_shuffle_epi8(v_o2l, m_wide),
+                    );
+                    let hi_b = _mm_shuffle_epi8(v_o2h, m_wide);
+                    let lo32 = _mm256_cvtepu8_epi32(lo_b);
+                    let hi32 = _mm256_slli_epi32::<8>(_mm256_cvtepu8_epi32(hi_b));
+                    let dist = _mm256_add_epi32(_mm256_or_si256(lo32, hi32), min_dis_v);
+                    mv = _mm256_max_epu32(mv, dist);
+                    let out_v: u32x8<_> = dist.simd_into(simd);
+                    *dst8 = out_v.into();
+
+                    i1 += 8 - ones;
+                    i2 += ones;
+                    i += 8;
+                }
+            }
+            let hi = _mm256_extracti128_si256::<1>(mv);
+            let m = _mm_max_epu32(_mm256_castsi256_si128(mv), hi);
+            let m = _mm_max_epu32(m, _mm_shuffle_epi32::<0x4E>(m));
+            let m = _mm_max_epu32(m, _mm_shuffle_epi32::<0xB1>(m));
+            (i, i1, i2, _mm_cvtsi128_si32(m) as u32)
+        }
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    fearless_simd::kernel!(
         /// AVX2 offset-width flag merge: 8 offsets/iter via 256-entry `pshufb` expand LUT
         /// and `vpmovzxbd` widening, plus direct 1B/2B/3B widen fast paths.
         #[allow(clippy::too_many_arguments)]
@@ -1330,44 +1564,9 @@ mod offset_merge {
 
             // 1B + 2B fast path (no 3-byte offsets; single pass, zero tmp memory).
             if o3_cnt == 0 {
+                let (mut i, mut i1, mut i2, max_fast) =
+                    merge_1_wide2_avx2(simd, o1, o2l, o2h, f1, out);
                 let mut max_v: __m256i = _mm256_setzero_si256();
-                let mut i = 0usize;
-                let mut i1 = 0usize;
-                let mut i2 = 0usize;
-
-                // Zero-branch fast inner loop while >= 8 bytes remain in both planes.
-                while i + 8 <= off_cnt && i1 + 8 <= o1_cnt && i2 + 8 <= o2_cnt {
-                    let f = f1[i >> 3] as usize;
-                    let ones = EXPAND_AVX2.cnt[f] as usize;
-                    let m_wide = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
-                    let m_o1 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
-
-                    let v_o1 = _mm_cvtsi64_si128(
-                        u64::from_le_bytes(o1[i1..i1 + 8].try_into().unwrap()) as i64,
-                    );
-                    let v_o2l = _mm_cvtsi64_si128(
-                        u64::from_le_bytes(o2l[i2..i2 + 8].try_into().unwrap()) as i64,
-                    );
-                    let v_o2h = _mm_cvtsi64_si128(
-                        u64::from_le_bytes(o2h[i2..i2 + 8].try_into().unwrap()) as i64,
-                    );
-
-                    let lo_b = _mm_or_si128(
-                        _mm_shuffle_epi8(v_o1, m_o1),
-                        _mm_shuffle_epi8(v_o2l, m_wide),
-                    );
-                    let hi_b = _mm_shuffle_epi8(v_o2h, m_wide);
-                    let lo32 = _mm256_cvtepu8_epi32(lo_b);
-                    let hi32 = _mm256_slli_epi32::<8>(_mm256_cvtepu8_epi32(hi_b));
-                    let dist = _mm256_add_epi32(_mm256_or_si256(lo32, hi32), min_dis_v);
-                    max_v = _mm256_max_epu32(max_v, dist);
-                    let out_v: u32x8<_> = dist.simd_into(simd);
-                    out_v.store_slice(&mut out[i..i + 8]);
-
-                    i1 += 8 - ones;
-                    i2 += ones;
-                    i += 8;
-                }
 
                 // Safe-load SIMD transition when one plane has 1..=7 bytes left.
                 while i + 8 <= off_cnt && i1 < o1_cnt && i2 < o2_cnt {
@@ -1396,7 +1595,7 @@ mod offset_merge {
                     i += 8;
                 }
 
-                let mut max_dist = hmax_ymm!(max_v);
+                let mut max_dist = max_fast.max(hmax_ymm!(max_v));
                 if i < off_cnt {
                     if i1 == o1_cnt {
                         max_dist = max_dist.max(widen2_avx2!(&o2l[i2..], &o2h[i2..], &mut out[i..]));
@@ -1433,44 +1632,9 @@ mod offset_merge {
                 let (tmp_m, rest) = rest.split_at_mut(wide_cnt);
                 let tmp_h = &mut rest[..wide_cnt];
 
-                let mut w = 0usize;
-                let mut i2 = 0usize;
-                let mut i3 = 0usize;
-
-                while w + 8 <= wide_cnt && i2 + 8 <= o2_cnt && i3 + 8 <= o3_cnt {
-                    let f = f2[w >> 3] as usize;
-                    let ones = EXPAND_AVX2.cnt[f] as usize;
-                    let m3 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
-                    let m2 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
-
-                    let v2l = _mm_cvtsi64_si128(
-                        u64::from_le_bytes(o2l[i2..i2 + 8].try_into().unwrap()) as i64,
-                    );
-                    let v2h = _mm_cvtsi64_si128(
-                        u64::from_le_bytes(o2h[i2..i2 + 8].try_into().unwrap()) as i64,
-                    );
-                    let v3l = _mm_cvtsi64_si128(
-                        u64::from_le_bytes(o3l[i3..i3 + 8].try_into().unwrap()) as i64,
-                    );
-                    let v3m = _mm_cvtsi64_si128(
-                        u64::from_le_bytes(o3m[i3..i3 + 8].try_into().unwrap()) as i64,
-                    );
-                    let v3h = _mm_cvtsi64_si128(
-                        u64::from_le_bytes(o3h[i3..i3 + 8].try_into().unwrap()) as i64,
-                    );
-
-                    let bl = _mm_or_si128(_mm_shuffle_epi8(v2l, m2), _mm_shuffle_epi8(v3l, m3));
-                    let bm = _mm_or_si128(_mm_shuffle_epi8(v2h, m2), _mm_shuffle_epi8(v3m, m3));
-                    let bh = _mm_shuffle_epi8(v3h, m3);
-
-                    tmp_l[w..w + 8].copy_from_slice(&(_mm_cvtsi128_si64(bl) as u64).to_le_bytes());
-                    tmp_m[w..w + 8].copy_from_slice(&(_mm_cvtsi128_si64(bm) as u64).to_le_bytes());
-                    tmp_h[w..w + 8].copy_from_slice(&(_mm_cvtsi128_si64(bh) as u64).to_le_bytes());
-
-                    i2 += 8 - ones;
-                    i3 += ones;
-                    w += 8;
-                }
+                let (mut w, mut i2, mut i3) = merge_wide_planes_avx2(
+                    simd, o2l, o2h, o3l, o3m, o3h, f2, tmp_l, tmp_m, tmp_h,
+                );
 
                 while w + 8 <= wide_cnt && i2 < o2_cnt && i3 < o3_cnt {
                     let f = f2[w >> 3] as usize;
@@ -1534,46 +1698,9 @@ mod offset_merge {
             }
 
             // Pass 2: weave 1B plane with wide 3-byte planes directly into `out`.
+            let (mut i, mut i1, mut iw, max_fast) =
+                merge_1_wide3_avx2(simd, o1, wl, wm, wh, f1, out);
             let mut max_v: __m256i = _mm256_setzero_si256();
-            let mut i = 0usize;
-            let mut i1 = 0usize;
-            let mut iw = 0usize;
-
-            while i + 8 <= off_cnt && i1 + 8 <= o1_cnt && iw + 8 <= wide_cnt {
-                let f = f1[i >> 3] as usize;
-                let ones = EXPAND_AVX2.cnt[f] as usize;
-                let m_w = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f] as i64);
-                let m_o1 = _mm_cvtsi64_si128(EXPAND_AVX2.mask64[f ^ 0xFF] as i64);
-
-                let v_o1 = _mm_cvtsi64_si128(
-                    u64::from_le_bytes(o1[i1..i1 + 8].try_into().unwrap()) as i64,
-                );
-                let v_wl = _mm_cvtsi64_si128(
-                    u64::from_le_bytes(wl[iw..iw + 8].try_into().unwrap()) as i64,
-                );
-                let v_wm = _mm_cvtsi64_si128(
-                    u64::from_le_bytes(wm[iw..iw + 8].try_into().unwrap()) as i64,
-                );
-                let v_wh = _mm_cvtsi64_si128(
-                    u64::from_le_bytes(wh[iw..iw + 8].try_into().unwrap()) as i64,
-                );
-
-                let b0 = _mm_or_si128(_mm_shuffle_epi8(v_o1, m_o1), _mm_shuffle_epi8(v_wl, m_w));
-                let b1 = _mm_shuffle_epi8(v_wm, m_w);
-                let b2 = _mm_shuffle_epi8(v_wh, m_w);
-
-                let d0 = _mm256_cvtepu8_epi32(b0);
-                let d1 = _mm256_slli_epi32::<8>(_mm256_cvtepu8_epi32(b1));
-                let d2 = _mm256_slli_epi32::<16>(_mm256_cvtepu8_epi32(b2));
-                let dist = _mm256_add_epi32(_mm256_or_si256(_mm256_or_si256(d0, d1), d2), min_dis_v);
-                max_v = _mm256_max_epu32(max_v, dist);
-                let out_v: u32x8<_> = dist.simd_into(simd);
-                out_v.store_slice(&mut out[i..i + 8]);
-
-                i1 += 8 - ones;
-                iw += ones;
-                i += 8;
-            }
 
             while i + 8 <= off_cnt && i1 < o1_cnt && iw < wide_cnt {
                 let f = f1[i >> 3] as usize;
@@ -1603,7 +1730,7 @@ mod offset_merge {
                 i += 8;
             }
 
-            let mut max_dist = hmax_ymm!(max_v);
+            let mut max_dist = max_fast.max(hmax_ymm!(max_v));
             if i < off_cnt {
                 if i1 == o1_cnt {
                     max_dist =
@@ -1644,14 +1771,17 @@ mod huffman_x86 {
     use fearless_simd::Level;
 
     use crate::entropy::huffman::{
-        PAYLOAD_SPLIT, TABLE_SIZE, decode_rounds_interleaved_body,
+        MARKER, PAYLOAD_SPLIT, TABLE_MASK, TABLE_SIZE, decode_rounds_interleaved_body,
     };
 
     fearless_simd::kernel!(
-        /// AVX2/BMI2/LZCNT-enabled 12-way interleaved Huffman round decoder.
+        /// AVX2/BMI1/BMI2/LZCNT-enabled 12-way interleaved Huffman round decoder.
         ///
-        /// Running under `Avx2` compiles `b >>= e & 0x3F` to 1-uop `shrx` (removing
-        /// the x86 `%cl` register bottleneck) and `leading_zeros` to `lzcnt`.
+        /// Running under `Avx2` compiles `b & !not_mask` to 1-uop `andn`, `b >>= e & 0x3F`
+        /// to 1-uop `shrx`, and `leading_zeros` to `lzcnt`. Passing `not_mask` and `marker`
+        /// as non-inline arguments keeps both in registers/stack without `movabs` bloat.
+        #[allow(clippy::too_many_arguments)]
+        #[inline(never)]
         fn huffman_decode_rounds_avx2(
             _simd: Avx2,
             work: &mut [u8],
@@ -1659,8 +1789,12 @@ mod huffman_x86 {
             entries: &[u16; TABLE_SIZE],
             p: &mut [usize; PAYLOAD_SPLIT],
             bits: &mut [u64; PAYLOAD_SPLIT],
+            not_mask: u64,
+            marker: u64,
         ) {
-            decode_rounds_interleaved_body(work, payload, entries, p, bits);
+            decode_rounds_interleaved_body::<true>(
+                work, payload, entries, p, bits, not_mask, marker,
+            );
         }
     );
 
@@ -1672,9 +1806,19 @@ mod huffman_x86 {
         p: &mut [usize; PAYLOAD_SPLIT],
         bits: &mut [u64; PAYLOAD_SPLIT],
     ) {
-        decode_rounds_interleaved_body(work, payload, entries, p, bits);
+        decode_rounds_interleaved_body::<false>(
+            work,
+            payload,
+            entries,
+            p,
+            bits,
+            !TABLE_MASK,
+            MARKER,
+        );
     }
 
+    /// Decode whole 60-symbol Huffman rounds using runtime-dispatched AVX2/BMI1/BMI2/LZCNT
+    /// kernels when available, falling back to the portable interleaved kernel otherwise.
     #[inline]
     pub fn huffman_decode_rounds(
         work: &mut [u8],
@@ -1685,15 +1829,92 @@ mod huffman_x86 {
     ) {
         let level = Level::new();
         if let Some(avx2) = level.as_avx2() {
-            huffman_decode_rounds_avx2(avx2, work, payload, entries, p, bits);
+            huffman_decode_rounds_avx2(avx2, work, payload, entries, p, bits, !TABLE_MASK, MARKER);
         } else {
             huffman_decode_rounds_fallback(work, payload, entries, p, bits);
+        }
+    }
+
+    fearless_simd::kernel!(
+        /// Hardware `popcnt` byte-slice bit count under x86-64 `Avx2`.
+        fn popcount_bytes_avx2(_simd: Avx2, bytes: &[u8]) -> usize {
+            let mut total = 0usize;
+            let (chunks, rem) = bytes.as_chunks::<8>();
+            for chunk in chunks {
+                total += u64::from_le_bytes(*chunk).count_ones() as usize;
+            }
+            for &b in rem {
+                total += b.count_ones() as usize;
+            }
+            total
+        }
+    );
+
+    /// Count set bits in `bytes`, using hardware `popcnt` when AVX2 is available.
+    #[inline]
+    pub fn popcount_bytes(bytes: &[u8]) -> usize {
+        let level = Level::new();
+        if let Some(avx2) = level.as_avx2() {
+            popcount_bytes_avx2(avx2, bytes)
+        } else {
+            crate::entropy::offset::popcount_bytes_portable(bytes)
+        }
+    }
+
+    fearless_simd::kernel!(
+        /// AVX2 32-byte/iter counter of Entropy `N` commands (`cmd >= ENTROPY_FIRST_NEW`).
+        fn count_new_commands_avx2(simd: Avx2, cmds: &[u8]) -> usize {
+            use core::arch::x86_64::{
+                __m256i, _mm_cvtsi128_si64, _mm_extract_epi64, _mm256_castsi256_si128,
+                _mm256_cmpgt_epi8, _mm256_extracti128_si256, _mm256_sad_epu8, _mm256_set1_epi8,
+                _mm256_setzero_si256, _mm256_sub_epi8, _mm256_xor_si256,
+            };
+            use fearless_simd::{SimdBase, u8x32};
+
+            let threshold = crate::codebook::ENTROPY_FIRST_NEW as u8;
+            let bias = _mm256_set1_epi8(0x80u8 as i8);
+            // Unsigned `c >= threshold` iff `(c ^ 0x80) as i8 > ((threshold - 1) ^ 0x80) as i8`.
+            let thresh_v = _mm256_set1_epi8(((threshold - 1) ^ 0x80) as i8);
+            let zero = _mm256_setzero_si256();
+
+            let (chunks, rem) = cmds.as_chunks::<32>();
+            let mut total = 0usize;
+            for block in chunks.chunks(255) {
+                let mut acc = zero;
+                for c in block {
+                    let v: __m256i = u8x32::from_slice(simd, c).into();
+                    let gt = _mm256_cmpgt_epi8(_mm256_xor_si256(v, bias), thresh_v);
+                    acc = _mm256_sub_epi8(acc, gt);
+                }
+                let sad = _mm256_sad_epu8(acc, zero);
+                let lo = _mm256_castsi256_si128(sad);
+                let hi = _mm256_extracti128_si256::<1>(sad);
+                total += _mm_cvtsi128_si64(lo) as usize
+                    + _mm_extract_epi64::<1>(lo) as usize
+                    + _mm_cvtsi128_si64(hi) as usize
+                    + _mm_extract_epi64::<1>(hi) as usize;
+            }
+            for &c in rem {
+                total += usize::from(c >= threshold);
+            }
+            total
+        }
+    );
+
+    /// Count Entropy `N` commands (`cmd >= ENTROPY_FIRST_NEW`), using AVX2 when available.
+    #[inline]
+    pub fn count_new_commands(cmds: &[u8]) -> usize {
+        let level = Level::new();
+        if let Some(avx2) = level.as_avx2() {
+            count_new_commands_avx2(avx2, cmds)
+        } else {
+            crate::entropy::offset::count_new_commands_portable(cmds)
         }
     }
 }
 
 #[cfg(all(feature = "alloc", target_arch = "x86_64"))]
-pub use huffman_x86::huffman_decode_rounds;
+pub use huffman_x86::{count_new_commands, huffman_decode_rounds, popcount_bytes};
 
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
@@ -1955,5 +2176,38 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn popcount_and_count_new_commands_match_portable_across_boundaries() {
+        use alloc::vec::Vec;
+        use crate::entropy::offset::{count_new_commands_portable, popcount_bytes_portable};
+
+        for &len in &[0usize, 1, 7, 8, 9, 31, 32, 33, 64, 127, 128, 129, 255, 256, 8159, 8160, 8161, 8200] {
+            let buf: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(131).wrapping_add(17) ^ (i >> 3)) as u8)
+                .collect();
+            assert_eq!(
+                popcount_bytes(&buf),
+                popcount_bytes_portable(&buf),
+                "popcount_bytes mismatch len={len}"
+            );
+            assert_eq!(
+                count_new_commands(&buf),
+                count_new_commands_portable(&buf),
+                "count_new_commands mismatch len={len}"
+            );
+        }
+
+        // Verify boundary bytes around ENTROPY_FIRST_NEW (130 vs 131) and 255*32 saturation.
+        let all_new = alloc::vec![crate::codebook::ENTROPY_FIRST_NEW as u8; 8200];
+        assert_eq!(count_new_commands(&all_new), 8200);
+        let all_rep = alloc::vec![(crate::codebook::ENTROPY_FIRST_NEW - 1) as u8; 8200];
+        assert_eq!(count_new_commands(&all_rep), 0);
+        let all_255 = alloc::vec![0xFFu8; 8200];
+        assert_eq!(count_new_commands(&all_255), 8200);
+        let all_zero = alloc::vec![0x00u8; 8200];
+        assert_eq!(count_new_commands(&all_zero), 0);
     }
 }
