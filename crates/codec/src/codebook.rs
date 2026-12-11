@@ -65,12 +65,16 @@ impl HeavyKind {
 /// One entry in a Heavy command codebook.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct HeavyEntry {
+    /// Command class (`L`, `R`, `S`, `N`, or `F`).
     pub kind: HeavyKind,
+    /// Number of literal bytes emitted by this token before the match.
     pub lit: u32,
+    /// Number of match bytes copied by this token (`0` for literals-only `L` tokens).
     pub len: u32,
 }
 
 impl HeavyEntry {
+    /// Construct a Heavy codebook entry from its kind, literal count, and match length.
     #[must_use]
     pub const fn new(kind: HeavyKind, lit: u32, len: u32) -> Self {
         Self { kind, lit, len }
@@ -456,12 +460,16 @@ pub enum EntropyKind {
 /// One entry in the Entropy command codebook.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct EntropyEntry {
+    /// Command class (`R` repeat/literals-only or `N` new offset).
     pub kind: EntropyKind,
+    /// Number of literal bytes emitted by this command (`0..=15`).
     pub lit: u8,
+    /// Number of match bytes copied by this command (`0..=32`).
     pub len: u8,
 }
 
 impl EntropyEntry {
+    /// Construct an Entropy codebook entry from its kind, literal count, and match length.
     #[must_use]
     pub const fn new(kind: EntropyKind, lit: u8, len: u8) -> Self {
         Self { kind, lit, len }
@@ -639,6 +647,7 @@ pub struct EntropyDecodeTables {
 }
 
 impl EntropyDecodeTables {
+    /// Build compact lookup tables from a 256-entry [`EntropyEntry`] codebook.
     #[must_use]
     pub const fn from_codebook(cb: &[EntropyEntry; ENTROPY_CODEBOOK_SIZE]) -> Self {
         let mut pack = [0u8; ENTROPY_CODEBOOK_SIZE * 2];

@@ -311,7 +311,7 @@ pub fn encode_with_lengths(dst: &mut [u8], s: &[u8], len: &[u8; SYMBOL_CNT]) -> 
 /// Count symbol frequencies in `s`, build optimal `<= 11`-bit canonical code lengths,
 /// and encode `s` into `dst`.
 ///
-/// `dst.len()` must be at least [`bound(s.len())`]. Returns exact bytes written.
+/// `dst.len()` must be at least [`bound`]`(s.len())`. Returns exact bytes written.
 pub fn encode(dst: &mut [u8], s: &[u8]) -> usize {
     let mut cnt = [0u32; SYMBOL_CNT];
     for &b in s {

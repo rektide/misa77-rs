@@ -7,7 +7,12 @@ use crate::wire::{ContainerVersion, Format, Level};
 #[non_exhaustive]
 pub enum Error {
     /// Input slice is shorter than required for a header or raw payload.
-    InputTooShort { needed: usize, actual: usize },
+    InputTooShort {
+        /// Minimum number of input bytes required.
+        needed: usize,
+        /// Actual number of input bytes provided.
+        actual: usize,
+    },
     /// Container does not start with the `MSA7` magic bytes.
     InvalidMagic([u8; 4]),
     /// Container version is not one of the supported formats (1, 3, 4).
@@ -16,7 +21,9 @@ pub enum Error {
     InvalidContainerFlags(u8),
     /// Container version disagrees with the inner stream header format.
     ContainerFormatMismatch {
+        /// Version byte parsed from the outer `MSA7` container header.
         container: ContainerVersion,
+        /// Wire format parsed from the inner 8-byte stream header.
         stream: Format,
     },
     /// Stream header flags byte is invalid.
@@ -24,7 +31,12 @@ pub enum Error {
     /// Declared uncompressed size exceeds `MAX_SRC_SIZE` or `usize::MAX`.
     UncompressedSizeTooLarge(u64),
     /// Declared uncompressed size exceeds caller's configured safety limit.
-    OutputLimitExceeded { declared: u64, limit: usize },
+    OutputLimitExceeded {
+        /// Uncompressed byte count declared in the stream header.
+        declared: u64,
+        /// Caller's configured maximum output size in bytes.
+        limit: usize,
+    },
     /// A single block's compressed wire length exceeds the configured streaming limit.
     BlockTooLarge {
         /// Compressed wire length of the offending block in bytes (header + payload).
@@ -33,9 +45,19 @@ pub enum Error {
         limit: usize,
     },
     /// Caller-provided destination slice is smaller than the declared output.
-    OutputBufferTooSmall { needed: usize, available: usize },
+    OutputBufferTooSmall {
+        /// Minimum destination buffer size required in bytes.
+        needed: usize,
+        /// Actual destination buffer length provided in bytes.
+        available: usize,
+    },
     /// Input slice contains unconsumed trailing bytes past the valid stream.
-    TrailingInput { consumed: usize, total: usize },
+    TrailingInput {
+        /// Exact number of compressed bytes consumed by the valid stream.
+        consumed: usize,
+        /// Total number of input bytes provided.
+        total: usize,
+    },
     /// Compression level is not in `1..=6` or `11..=13`.
     InvalidLevel(i32),
     /// Valid compression level not yet implemented in this build.

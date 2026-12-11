@@ -7,10 +7,51 @@
 //!   slice `&mut [u8]`. Supports both whole-block decoding and intra-block
 //!   resumable pauses so adversarial high-expansion blocks (e.g. repeated
 //!   `R(0, 65536)` tokens) decode cleanly inside a bounded slab.
-//! - **Layer 2 — [`StreamDecoder`]** (`#[cfg(feature = "alloc")]`):
+//! - **Layer 2 — `StreamDecoder`** (`#[cfg(feature = "alloc")]`):
 //!   wraps [`BlockState`] with an owned contiguous shift-window buffer and
-//!   [`StreamConfig`], exposing native backpressure through
-//!   [`StreamDecoder::output`] and [`StreamDecoder::consume_output`].
+//!   [`crate::stream::StreamConfig`], exposing native backpressure through
+//!   `StreamDecoder::output` and `StreamDecoder::consume_output`.
+//!
+//! # Example (`StreamDecoder`)
+//!
+//! ```
+//! # #[cfg(feature = "alloc")] {
+//! use misa77::{
+//!     EncodeConfig, HEADER_SIZE, Header, Level, Step, StreamConfig, encode_vec,
+//!     heavy::StreamDecoder,
+//! };
+//!
+//! let plain = b"heavy streaming window example ".repeat(200);
+//! let compressed = encode_vec(&plain, EncodeConfig { level: Level::L6 })?;
+//!
+//! let hdr = Header::parse(&compressed)?;
+//! let mut dec = StreamDecoder::new(hdr, StreamConfig::default())?;
+//! let mut input = &compressed[HEADER_SIZE..];
+//! let mut restored = Vec::new();
+//!
+//! loop {
+//!     let p = dec.step(input)?;
+//!     input = &input[p.consumed..];
+//!     match p.status {
+//!         Step::Output => {
+//!             restored.extend_from_slice(dec.output());
+//!             let n = dec.output().len();
+//!             dec.consume_output(n);
+//!         }
+//!         Step::Done => {
+//!             restored.extend_from_slice(dec.output());
+//!             let n = dec.output().len();
+//!             dec.consume_output(n);
+//!             dec.finish(input)?;
+//!             break;
+//!         }
+//!         Step::NeedInput { .. } => panic!("full slice already provided"),
+//!     }
+//! }
+//! assert_eq!(restored, plain);
+//! # }
+//! # Ok::<(), misa77::Error>(())
+//! ```
 
 #[cfg(feature = "alloc")]
 use alloc::vec;

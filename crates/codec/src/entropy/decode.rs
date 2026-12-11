@@ -147,31 +147,52 @@ impl EntropyScratch {
 /// Structural metadata for one block inside an Entropy stream (`misa77 inspect`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EntropyBlockStats {
+    /// Zero-based index of this block within the stream.
     pub index: usize,
+    /// Uncompressed output byte count produced by this block (`<= 256 KiB`).
     pub output_len: usize,
+    /// Block mode byte (`0` = stored, `1` = plain, `2` = SUB, `3` = DELTA, `4` = SUB+DELTA).
     pub mode: u8,
+    /// 10-bit mask indicating which substreams (`S_CMD..=S_O3H`) were Huffman-coded.
     pub coded_mask: u16,
+    /// Number of command bytes in the block (`0` for stored blocks).
     pub cmd_cnt: usize,
+    /// Number of literal bytes in the block (`0` for stored blocks).
     pub lit_cnt: usize,
+    /// Count of 1-byte offsets decoded for this block.
     pub o1_cnt: usize,
+    /// Count of 2-byte offsets decoded for this block.
     pub o2_cnt: usize,
+    /// Count of 3-byte offsets decoded for this block.
     pub o3_cnt: usize,
+    /// Per-4 KiB cell DELTA strides (`0..=32`) when `mode` enables DELTA; empty otherwise.
     pub delta_strides: Vec<u8>,
 }
 
 /// Non-timed structural statistics for a valid Entropy stream (`misa77 inspect`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EntropyStats {
+    /// Declared uncompressed payload length in bytes.
     pub uncompressed_len: usize,
+    /// Total raw compressed stream length in bytes (including the 8-byte header and trailer).
     pub compressed_len: usize,
+    /// True when `uncompressed_len <= ENTROPY_SMALL_LIM` (raw stored without blocks or trailer).
     pub is_small: bool,
+    /// Per-block structural breakdown in wire order.
     pub blocks: Vec<EntropyBlockStats>,
+    /// Number of mode-0 (stored) blocks in the stream.
     pub stored_blocks: u64,
+    /// Number of mode 1..=4 (coded) blocks in the stream.
     pub coded_blocks: u64,
+    /// Total command bytes across all coded blocks.
     pub total_cmds: u64,
+    /// Total literal bytes across all coded blocks.
     pub total_lits: u64,
+    /// Total 1-byte offsets across all coded blocks.
     pub total_o1: u64,
+    /// Total 2-byte offsets across all coded blocks.
     pub total_o2: u64,
+    /// Total 3-byte offsets across all coded blocks.
     pub total_o3: u64,
 }
 

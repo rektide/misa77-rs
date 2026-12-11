@@ -140,26 +140,47 @@ impl<S: fearless_simd::Simd> CopyKernel for SimdCopy<S> {
 /// Non-timed structural statistics for a valid Heavy stream (`misa77 inspect`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct HeavyStats {
+    /// Active Heavy codebook (`A` or `S`) parsed from the stream header.
     pub codebook: Option<HeavyCodebook>,
+    /// Declared uncompressed payload length in bytes.
     pub uncompressed_len: usize,
+    /// Total raw compressed stream length in bytes (including the 8-byte header).
     pub compressed_len: usize,
+    /// True when `uncompressed_len <= HEAVY_SMALL_LIM` (raw stored without blocks).
     pub is_small: bool,
+    /// Number of Heavy blocks decoded in this stream.
     pub blocks: u64,
+    /// Total number of command tokens across all blocks.
     pub tokens: u64,
+    /// Number of small tokens (`lit <= 16 && len <= 32`) handled by fixed-width copies.
     pub small_tokens: u64,
+    /// Number of big tokens (`lit > 16 || len > 32`) requiring general copies.
     pub big_tokens: u64,
+    /// Count of `L` (literals-only) tokens.
     pub kind_l: u64,
+    /// Count of `R` (repeat-distance match) tokens.
     pub kind_r: u64,
+    /// Count of `S` (1-byte offset match) tokens.
     pub kind_s: u64,
+    /// Count of `N` (2-byte offset match) tokens.
     pub kind_n: u64,
+    /// Count of `F` (3-byte offset match) tokens.
     pub kind_f: u64,
+    /// Total literal bytes emitted directly by command tokens.
     pub total_cmd_literals: u64,
+    /// Total trailing raw literal bytes emitted at the end of blocks.
     pub total_trailing_literals: u64,
+    /// Total match bytes copied across all blocks.
     pub total_match_bytes: u64,
+    /// Minimum match distance observed (`0` if no matches were present).
     pub min_distance: usize,
+    /// Maximum match distance observed (`0` if no matches were present).
     pub max_distance: usize,
+    /// Total command-stream bytes across all blocks.
     pub cmd_bytes: usize,
+    /// Total offset-stream bytes across all blocks.
     pub off_bytes: usize,
+    /// Total literal-stream bytes across all blocks.
     pub lit_bytes: usize,
 }
 

@@ -7,6 +7,22 @@
 //!   require whole-stream access by wire format (Light stores literals in reverse
 //!   before its suffix; Entropy stores its `[32B prefix][48B suffix]` at EOF).
 //!   These helpers validate the leading header before allocating output buffers.
+//!
+//! # Example
+//!
+//! ```
+//! use misa77::{DecodeConfig, EncodeConfig, Level, io};
+//!
+//! let plain = b"misa77::io streaming Heavy round-trip ".repeat(128);
+//! let mut container = Vec::new();
+//! io::encode_container_reader(&plain[..], &mut container, EncodeConfig { level: Level::L6 })?;
+//!
+//! let mut restored = Vec::new();
+//! let written = io::decode_container_reader(&container[..], &mut restored, DecodeConfig::default())?;
+//! assert_eq!(written as usize, plain.len());
+//! assert_eq!(restored, plain);
+//! # Ok::<(), std::io::Error>(())
+//! ```
 
 use std::{
     io::{self, Read, Write},

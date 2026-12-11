@@ -134,9 +134,13 @@ const _: () = {
 /// The block's final token has `len == 0` and `kind == TK_LIT as u8`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Token {
+    /// Number of preceding literal bytes to emit before the match.
     pub lits: u32,
+    /// Number of match bytes to copy (`0` for the final literal-only token).
     pub len: u32,
+    /// Match distance in bytes (ignored when `kind == TK_LIT`).
     pub dist: u32,
+    /// Token class (`TK_LIT`, `TK_REP`, `TK_O1`, `TK_O2`, or `TK_O3`).
     pub kind: u8,
 }
 
@@ -168,23 +172,41 @@ pub(crate) fn log2_f64(x: f64) -> f64 {
 /// Modelled (ratio + decode-time) cost tables fitted to [`ENTROPY_CODEBOOK`].
 #[derive(Clone, Debug)]
 pub struct PriceTable {
+    /// Per-command fixed-point price in units of [`PriceTable::UNIT`].
     pub cmd: [u32; ENTROPY_CODEBOOK_SIZE],
+    /// Per-byte literal price (either raw byte or SUB residual byte when `sub` is true).
     pub lit: [u32; 256],
+    /// True when `lit` models SUB-transformed literal residuals rather than raw bytes.
     pub sub: bool,
+    /// Per-value price for 1-byte offsets (`S_O1`).
     pub o1: [u32; 256],
+    /// Per-byte prices for 2-byte offsets (`[S_O2L, S_O2H]`).
     pub o2: [[u32; 256]; 2],
+    /// Per-byte prices for 3-byte offsets (`[S_O3L, S_O3M, S_O3H]`).
     pub o3: [[u32; 256]; 3],
+    /// Flag bit prices for `S_F1` (`[0, 1]`).
     pub f1: [u32; 2],
+    /// Flag bit prices for `S_F2` (`[0, 1]`).
     pub f2: [u32; 2],
+    /// Additional decode-time penalty for merged 2/3-byte offsets.
     pub merge: u32,
+    /// Additional cache-miss penalty for far offsets (`> 64 KiB`).
     pub far: u32,
+    /// Minimum DP price to emit a pure literal run of length `0..=RUN_TAB`.
     pub lit_price: [u32; RUN_TAB + 1],
+    /// First codebook command byte achieving `lit_price[r]`.
     pub lit_first: [u8; RUN_TAB + 1],
+    /// Minimum DP price to emit a repeat-distance continuation match of length `0..=LEN_TAB`.
     pub match_price: [u32; LEN_TAB + 1],
+    /// First codebook command byte achieving `match_price[l]`.
     pub match_first: [u8; LEN_TAB + 1],
+    /// Combined `(lit_run, match_len)` carry-in DP prices indexed by `[is_new][len][run]`.
     pub carry_price: [[[u32; RUN_TAB + 1]; LEN_TAB + 1]; 2],
+    /// Command byte achieving `carry_price[is_new][len][run]`.
     pub carry_cmd: [[[u8; RUN_TAB + 1]; LEN_TAB + 1]; 2],
+    /// Minimum token count for emitting a match of length `len` of class `kind`.
     pub token_cnt: [[u32; LEN_TAB + 1]; TK_CNT],
+    /// Additional price adjustment for extending a literal run of length `0..=RUN_TAB`.
     pub run_extra: [u32; RUN_TAB + 1],
 }
 

@@ -40,11 +40,14 @@ pub const fn codebook_for_size(src_len: usize) -> HeavyCodebook {
 /// `dis` is the match distance (`>= 33`) for `S`/`N`/`F` tokens (ignored for `L` and `R`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct HeavyToken {
+    /// Command byte indexing the active Heavy codebook (`0..=255`).
     pub code: u8,
+    /// Match distance in bytes (`>= 33`) for `S`/`N`/`F` tokens; ignored for `L` and `R`.
     pub dis: u32,
 }
 
 impl HeavyToken {
+    /// Construct a Heavy token from its codebook byte and match distance.
     #[must_use]
     pub const fn new(code: u8, dis: u32) -> Self {
         Self { code, dis }

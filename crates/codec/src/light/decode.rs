@@ -131,17 +131,29 @@ impl<S: fearless_simd::Simd> CopyKernel for SimdCopy<S> {
 /// Non-timed structural statistics for a valid Light stream (`misa77 inspect`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct LightStats {
+    /// Declared uncompressed payload length in bytes.
     pub uncompressed_len: usize,
+    /// Total raw compressed stream length in bytes (including the 8-byte header).
     pub compressed_len: usize,
+    /// True when `uncompressed_len <= LIGHT_SMALL_LIM` (raw stored without sequences).
     pub is_small: bool,
+    /// Trailing raw literal suffix length in bytes (`>= 32` for non-small streams).
     pub suffix_len: usize,
+    /// Total number of `(literals, match)` sequences decoded before the suffix.
     pub sequences: u64,
+    /// Number of sequences whose literal run used extended varint bytes (`raw_lit == 7`).
     pub extended_literal_sequences: u64,
+    /// Total literal bytes emitted across all sequences (excluding `suffix_len`).
     pub total_seq_literals: u64,
+    /// Total match bytes copied across all sequences.
     pub total_match_bytes: u64,
+    /// Minimum match distance observed (`0` if no sequences were present).
     pub min_distance: usize,
+    /// Maximum match distance observed (`0` if no sequences were present).
     pub max_distance: usize,
+    /// Total bytes consumed by forward control tokens and extended-literal varints.
     pub control_bytes: usize,
+    /// Total bytes stored in the reverse literal stream (excluding `suffix_len`).
     pub literal_bytes: usize,
 }
 

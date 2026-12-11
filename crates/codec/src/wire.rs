@@ -1,4 +1,29 @@
 //! Wire-format constants, stream headers, `MSA7` container framing, and size bounds.
+//!
+//! Works under `--no-default-features` (`#![no_std]`, zero heap allocation).
+//!
+//! # Example
+//!
+//! ```
+//! use misa77::{
+//!     ContainerHeader, ContainerVersion, Format, Header, Level, compress_bound,
+//!     unwrap_container_checked,
+//! };
+//!
+//! // Build a valid 6-byte container header + 8-byte Light stream header for a 0-byte payload.
+//! let ch = ContainerHeader::for_format(Format::Light);
+//! let hdr = Header { uncompressed_len: 0, format: Format::Light };
+//! let mut buf = [0u8; 14];
+//! buf[..6].copy_from_slice(&ch.to_bytes());
+//! buf[6..14].copy_from_slice(&hdr.to_bytes());
+//!
+//! let (parsed_ch, parsed_hdr, stream) = unwrap_container_checked(&buf)?;
+//! assert_eq!(parsed_ch.version, ContainerVersion::Light);
+//! assert_eq!(parsed_hdr, hdr);
+//! assert_eq!(stream.len(), 8);
+//! assert!(compress_bound(1024, Level::L3)? >= 1024);
+//! # Ok::<(), misa77::Error>(())
+//! ```
 
 use crate::error::Error;
 
@@ -80,7 +105,9 @@ impl Format {
 /// Parsed 8-byte `misa77` stream header.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Header {
+    /// Declared uncompressed byte length (56-bit unsigned integer `<= MAX_SRC_SIZE`).
     pub uncompressed_len: u64,
+    /// Wire format and Heavy codebook encoded in the top flags byte.
     pub format: Format,
 }
 
@@ -180,7 +207,9 @@ impl ContainerVersion {
 /// Parsed 6-byte `.misa77` CLI container header.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ContainerHeader {
+    /// Container format version (`1` = Light, `3` = Heavy, `4` = Entropy).
     pub version: ContainerVersion,
+    /// Reserved container flags byte (must be `0` in `misa77` 0.9.0).
     pub flags: u8,
 }
 
@@ -252,15 +281,24 @@ pub fn unwrap_container_checked(src: &[u8]) -> Result<(ContainerHeader, Header, 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(u8)]
 pub enum Level {
+    /// Light level 1 (`light_blitz`): fastest greedy 1-slot hash encoder.
     L1 = 1,
+    /// Light level 2 (`light_swift`): fast 2-slot hash encoder.
     L2 = 2,
+    /// Light level 3 (`light_loose`, default): 8-way SIMD-tagged row hash encoder.
     #[default]
     L3 = 3,
+    /// Light level 4 (`light_keen`): hash-chain lazy encoder.
     L4 = 4,
+    /// Light level 5 (`light_optimal`): SA-IS suffix-array optimal Light parser.
     L5 = 5,
+    /// Heavy level 6 (`heavy_optimal`): SA-IS + Codebook A/S optimal Heavy parser.
     L6 = 6,
+    /// Entropy level 11 (`entropy_fast`): fast 3/4/8-byte hash Entropy encoder.
     L11 = 11,
+    /// Entropy level 12 (`entropy_mid`): mid-tier hash + lookahead Entropy encoder.
     L12 = 12,
+    /// Entropy level 13 (`entropy_optimal`): SA-IS + DELTA stride-proposing optimal Entropy encoder.
     L13 = 13,
 }
 
@@ -315,6 +353,7 @@ impl TryFrom<i8> for Level {
 /// Configuration for encoding.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct EncodeConfig {
+    /// Compression level to apply (`L1`–`L6`, `L11`–`L13`; defaults to [`Level::L3`]).
     pub level: Level,
 }
 

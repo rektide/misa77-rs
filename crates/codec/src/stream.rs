@@ -3,7 +3,7 @@
 //! These types are zero-allocation and always available (including under
 //! `--no-default-features` / `#![no_std]`). They are shared across bounded-memory
 //! streaming state machines such as [`crate::heavy::BlockState`] and
-//! [`crate::heavy::StreamDecoder`].
+//! `heavy::StreamDecoder` (`#[cfg(feature = "alloc")]`).
 
 /// Configuration for bounded-memory windowed streaming decoders.
 ///
@@ -104,10 +104,10 @@ pub enum Step {
 
     /// Decoded plaintext bytes are ready to be drained before continuing.
     ///
-    /// For [`crate::heavy::StreamDecoder`], read from `output()` and advance via
-    /// `consume_output(n)`. For [`crate::heavy::BlockState`], drain the newly
-    /// written range in `win` and slide the trailing `history_len()` bytes to
-    /// `win[0..]` when the slab is full.
+    /// For `heavy::StreamDecoder` (`#[cfg(feature = "alloc")]`), read from
+    /// `output()` and advance via `consume_output(n)`. For
+    /// [`crate::heavy::BlockState`], drain the newly written range in `win` and
+    /// slide the trailing `history_len()` bytes to `win[0..]` when the slab is full.
     Output,
 
     /// All [`Header::uncompressed_len`](crate::Header::uncompressed_len) bytes
