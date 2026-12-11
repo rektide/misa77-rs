@@ -12,15 +12,15 @@ Pinned upstream reference: **`welcome-to-the-sunny-side/misa77` at `8abad1d7ef6b
 
 - **Pure safe Rust (`#![forbid(unsafe_code)]`)**: Zero `unsafe` across the entire codec, including runtime-dispatched AVX2/SSE2/NEON SIMD via `fearless_simd = "=1.2.0"`.
 - **Sans-IO & `#![no_std]` core**:
-  - `--no-default-features`: zero external dependencies and zero heap allocation for header/container inspection, `compress_bound`, and Light/Heavy slice-to-slice decoding (`decode_into`).
-  - `--no-default-features --features alloc`: full 9-level encode and 3-format decode with reusable `Encoder`/`Decoder` workspaces, still `#![no_std]`.
-  - Default `std`: adds thin `misa77::io` (`Read`/`Write`) helpers and `From<Error> for io::Error`.
+  - `--no-default-features`: zero external dependencies and zero heap allocation for header/container inspection, `compress_bound`, Light/Heavy slice-to-slice decoding (`decode_into`), and zero-allocation incremental `heavy::BlockState` decoding.
+  - `--no-default-features --features alloc`: full 9-level encode, 3-format decode with reusable `Encoder`/`Decoder` workspaces, and owning shift-window `heavy::StreamDecoder`, still `#![no_std]`.
+  - Default `std`: adds thin `misa77::io` (`Read`/`Write`, streaming Heavy in bounded RAM) helpers and `From<Error> for io::Error`.
 - **Complete 9/9 level parity & byte-identical output**:
   - Decodes Light (`0x00`), Heavy (`0x01` Codebook A, `0x05` Codebook S), and Entropy (`0x02`, modes `0..=4`, 12-way 11-bit Huffman, SUB, DELTA strides `0..=32`).
   - Encodes all nine public levels: Light **L1** (`blitz`), **L2** (`swift`), **L3** (`loose`, default), **L4** (`keen`), **L5** (`optimal`); Heavy **L6** (`heavy_optimal`); Entropy **L11** (`entropy_fast`), **L12** (`entropy_mid`), **L13** (`entropy_optimal`).
   - Produces **100% byte-for-byte identical** streams to upstream C++ `8abad1d` across all standard and Silesia test files on L1–L5, L11–L13, and every multi-kilobyte L6 input (2 bytes smaller on 256-byte `ramp256`, avoiding C++'s offset-0 sentinel collision).
-- **Competitive with (and often faster than) C++**: Under `#![forbid(unsafe_code)]`, `--features simd` hits **93–101% of hand-written C++ AVX2 assembly** across Light/Heavy decode (including **93.4%** on high-literal Silesia `sao` and up to **28.8 GB/s** Light / **42.3 GB/s** Heavy), **104–219% of C++ `MISA77_ASM=OFF`** on Entropy decode, and **beats C++ `ASM=ON`** on L3 (**+6–16%**), L6 (**+20–45%**), L11 (all 4 built-in fixtures + Silesia `sao`), and L13 (`xml`, `rep1m`, `incomp1m`) encode.
-- **Permanent semantic oracles**: Every optimized or SIMD decoder/kernel retains its exact scalar oracle for differential unit testing (`126` workspace tests, `1,296` bidirectional 9-level C++ ↔ Rust interop checks).
+- **Competitive with (and often faster than) C++**: Under `#![forbid(unsafe_code)]`, `--features simd` hits **93–101% of hand-written C++ AVX2 assembly** across Light/Heavy decode (including **93.4%** on high-literal Silesia `sao` and up to **28.8 GB/s** Light / **42.3 GB/s** Heavy), **113–230% of C++ `MISA77_ASM=OFF`** (**70–81% of `ASM=ON`**) on Entropy decode, and **beats C++ `ASM=ON`** on L3 (**+6–16%**), L6 (**+20–45%**), L11 (all 4 built-in fixtures + Silesia `sao`), and L13 (`xml`, `rep1m`, `incomp1m`) encode.
+- **Permanent semantic oracles & strict API docs**: Every optimized or SIMD decoder/kernel retains its exact scalar oracle for differential unit testing (`138` workspace tests, `1,296` bidirectional 9-level C++ ↔ Rust interop checks), and `crates/codec` enforces `#![deny(missing_docs)]` with `RUSTDOCFLAGS='-D rustdoc::all'` clean across all feature tiers and explicit upstream-parity callouts.
 
 ## Workspace Crates & Features
 
@@ -105,11 +105,11 @@ Four diverse real-world files from the pinned Silesia corpus: `dickens` (10.19 M
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `dickens` | Light L3 | 51.3% | 5,558.1 | 5,534.1 | 4,620.1 | **5,375.2** | **96.7%** | **97.1%** |
 | `dickens` | Heavy L6 | 37.1% | 3,698.1 | 3,548.1 | 2,436.0 | **2,987.2** | 80.8% | 84.2% |
-| `dickens` | Entropy L11 | 31.6% | 2,607.2 | 1,522.6 | 824.5 | **1,468.2** | 56.3% | **96.4%** |
+| `dickens` | Entropy L11 | 31.6% | 2,560.0 | 1,531.8 | 1,094.6 | **1,868.8** | **73.0%** | **122.0%** |
 | `dickens` | Entropy L13 | 28.8% | 2,759.3 | 1,644.1 | 1,162.7 | **1,807.9** | 65.5% | **110.0%** |
 | `xml` | Light L3 | 20.1% | 12,284.6 | 12,040.7 | 9,116.6 | **10,816.2** | **88.0%** | 89.8% |
 | `xml` | Heavy L6 | 11.6% | 9,260.7 | 8,169.6 | 6,321.4 | **7,346.6** | 79.3% | 89.9% |
-| `xml` | Entropy L11 | 10.5% | 5,668.5 | 3,663.3 | 2,578.9 | **3,757.9** | 66.3% | **102.6%** |
+| `xml` | Entropy L11 | 10.5% | 5,582.0 | 3,445.7 | 2,685.1 | **3,907.4** | **70.0%** | **113.4%** |
 | `xml` | Entropy L13 | 9.1% | 6,459.4 | 4,128.8 | 2,709.0 | **4,286.7** | 66.4% | **103.8%** |
 | `mozilla` | Light L3 | 48.2% | 6,668.8 | 6,251.4 | 4,780.8 | **5,403.6** | 81.0% | 86.4% |
 | `mozilla` | Heavy L6 | 37.1% | 5,316.1 | 4,671.2 | 3,310.4 | **4,374.0** | 82.3% | **93.6%** |
@@ -117,10 +117,10 @@ Four diverse real-world files from the pinned Silesia corpus: `dickens` (10.19 M
 | `mozilla` | Entropy L13 | 28.4% | 2,702.6 | 1,619.4 | 1,371.9 | **1,817.2** | 67.2% | **112.2%** |
 | `sao` | Light L3 | 85.4% | 7,071.7 | 6,734.8 | 4,996.2 | **6,606.9** | **93.4%** | **98.1%** |
 | `sao` | Heavy L6 | 77.0% | 5,274.1 | 4,889.7 | 3,380.7 | **4,100.4** | 77.7% | 83.9% |
-| `sao` | Entropy L11 | 69.6% | 2,157.0 | 978.1 | 966.7 | **1,348.9** | 62.5% | **137.9%** |
+| `sao` | Entropy L11 | 69.6% | 2,183.4 | 1,309.7 | 993.5 | **1,685.6** | **77.2%** | **128.7%** |
 | `sao` | Entropy L13 | 66.5% | 2,494.2 | 1,435.4 | 1,043.4 | **1,520.5** | 61.0% | **105.9%** |
 
-*3-file Silesia L3 decode aggregate (`dickens`, `sao`, `xml` via `cargo xtask comparison-report`): Rust SIMD **6,533.7 MB/s** vs C++ `ASM=ON` **6,917.7 MB/s** (**94.4%**) and `ASM=OFF` **6,777.7 MB/s** (**96.4%**).*
+*3-file Silesia aggregates (`dickens`, `sao`, `xml` via `cargo xtask comparison-report`): L3 decode Rust SIMD **6,533.7 MB/s** (**94.4%** `ASM=ON`, **96.4%** `ASM=OFF`); L11 decode **2,048.6 MB/s** (**74.2%** `ASM=ON`, **123.6%** `ASM=OFF`); L12 decode **2,112.6 MB/s** (**75.6%** `ASM=ON`, **127.2%** `ASM=OFF`, with `sao` L12 hitting **81.1%** `ASM=ON` / **137.3%** `ASM=OFF`).*
 
 #### Silesia Encode (Warm In-Memory, 15/15 Byte-Identical to Upstream C++, MB/s)
 
@@ -152,19 +152,19 @@ Zero-download deterministic fixtures (`crates/codec/src/fixtures.rs`): `rep1m` (
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `rep1m` | Light L3 | 10.3% | 20,787.3 | 19,579.8 | 14,689.6 | **19,582.0** | **94.2%** | **100.0%** |
 | `rep1m` | Heavy L6 | 5.2% | 12,989.8 | 10,242.1 | 10,067.0 | **13,109.7** | **100.9%** | **128.0%** |
-| `rep1m` | Entropy L11 | 3.4% | 9,259.4 | 6,357.5 | 4,809.5 | **6,113.1** | 66.0% | 96.2% |
-| `rep1m` | Entropy L12 | 2.9% | 9,356.4 | 6,031.0 | 5,052.4 | **6,629.8** | 70.9% | **109.9%** |
-| `rep1m` | Entropy L13 | 2.5% | 9,546.5 | 6,130.7 | 5,404.4 | **6,389.2** | 66.9% | **104.2%** |
+| `rep1m` | Entropy L11 | 3.4% | 9,222.2 | 6,100.9 | 4,809.5 | **7,138.0** | **77.4%** | **117.0%** |
+| `rep1m` | Entropy L12 | 2.9% | 9,165.1 | 6,031.0 | 5,052.4 | **6,993.0** | **76.3%** | **116.0%** |
+| `rep1m` | Entropy L13 | 2.5% | 9,510.7 | 6,130.7 | 5,404.4 | **6,648.0** | **69.9%** | **108.4%** |
 | `mixed1m` | Light L3 | 69.9% | 28,991.8 | 29,081.9 | 25,634.4 | **28,761.2** | **99.2%** | **98.9%** |
-| `mixed1m` | Heavy L6 | 66.6% | 38,256.6 | 39,833.5 | **39,889.5** | 37,478.6 | **98.0%** | 94.1% |
-| `mixed1m` | Entropy L11 | 57.2% | 1,834.1 | 1,012.5 | 1,113.1 | **1,374.9** | 75.0% | **135.8%** |
-| `mixed1m` | Entropy L12 | 56.2% | 1,898.5 | 1,029.9 | 1,150.4 | **1,436.3** | 75.7% | **139.5%** |
-| `mixed1m` | Entropy L13 | 43.0% | 4,567.6 | 2,091.2 | 2,265.7 | **3,237.5** | 70.9% | **154.8%** |
+| `mixed1m` | Heavy L6 | 66.6% | 40,061.7 | 40,521.5 | 39,408.3 | **40,455.9** | **101.0%** | **99.8%** |
+| `mixed1m` | Entropy L11 | 57.2% | 1,828.9 | 1,012.5 | 1,113.1 | **1,390.0** | **76.0%** | **137.3%** |
+| `mixed1m` | Entropy L12 | 56.2% | 1,880.6 | 1,029.9 | 1,150.4 | **1,418.0** | **75.4%** | **137.7%** |
+| `mixed1m` | Entropy L13 | 43.0% | 4,535.6 | 2,050.3 | 2,265.7 | **3,506.0** | **77.3%** | **171.0%** |
 | `walk64k` | Light L3 | 100.3% | 47,871.4 | 55,118.6 | 51,120.1 | **50,027.5** | **104.5%** | 90.8% |
 | `walk64k` | Heavy L6 | 99.8% | 37,991.9 | 43,895.5 | 40,107.7 | **42,335.9** | **111.4%** | 96.4% |
-| `walk64k` | Entropy L11 | 50.0% | 1,084.8 | 634.6 | 663.0 | **835.8** | 77.0% | **131.7%** |
-| `walk64k` | Entropy L12 | 46.5% | 959.0 | 593.7 | 645.5 | **766.5** | 79.9% | **129.1%** |
-| `walk64k` | Entropy L13 | 25.1% | 2,722.3 | 959.2 | 1,524.9 | **2,098.9** | 77.1% | **218.8%** |
+| `walk64k` | Entropy L11 | 50.0% | 1,075.9 | 634.6 | 663.0 | **836.0** | **77.7%** | **131.7%** |
+| `walk64k` | Entropy L12 | 46.5% | 957.9 | 593.7 | 645.5 | **773.0** | **80.7%** | **130.2%** |
+| `walk64k` | Entropy L13 | 25.1% | 2,761.3 | 960.4 | 1,524.9 | **2,209.0** | **80.0%** | **230.0%** |
 | `incomp1m` | L3 / L6 / L11–13 | 100.0% | 43.2–44.3 GB/s | 42.9–44.2 GB/s | 43.0–44.7 GB/s | **42.8–44.5 GB/s** | **98–102%** | **97–102%** |
 
 #### Encode Across All 9 Levels (36/36 Byte-Identical to Upstream C++, MB/s)
@@ -183,10 +183,9 @@ Zero-download deterministic fixtures (`crates/codec/src/fixtures.rs`): `rep1m` (
 
 ### 3. Where the Performance Came From (Key Engineering Highlights)
 
-- **Zero-bounds-check safe windowing (`#![forbid(unsafe_code)]`)**: Light (`FAST_STEP` 256B LUT + adaptive short/extended-literal 8-seq fixed `[u8; N]` windows lifting `sao` L3 by **+140%** to `6.6 GB/s`), Heavy (RIP-relative packed `u64` tables + 4-token batching + `split_at_mut` inline `R(0, 64)` 2×32B AVX2 copies), and Entropy (`64K` sliding command windows) eliminate per-token slice panic checks and stack spills while staying 100% safe Rust.
-- **Single-boundary `fearless_simd` dispatch**: Dispatching once per stream/block keeps entire loops inside `-C target-feature=+avx2` with single-instruction `vmovups ymm` copies, 3-instruction `lcp32` (`vpcmpeqb` + `vpmovmskb` + `tzcnt`), `_mm256_movemask_ps` `row_mask`, 11.9× faster AVX2 strided DELTA prefix-sums (`35.7 → 3.0 µs` on `walk64k` L13), and 3.97× faster offset-width flag merging (`13.1 → 3.3 µs`).
+- **Zero-bounds-check safe windowing (`#![forbid(unsafe_code)]`)**: Light (`FAST_STEP` 256B LUT + adaptive short/extended-literal 8-seq fixed `[u8; N]` windows lifting `sao` L3 by **+140%** to `6.6 GB/s`), Heavy (RIP-relative packed `u64` tables + 4-token batching + `split_at_mut` inline `R(0, 64)` 2×32B AVX2 copies), and Entropy (unified clamped 4-command batching + L1-tiled 128-round BMI1 `andn` Huffman + isolated AVX2 offset-merge kernels beating C++ `ASM=ON` on `dickens` command & offset-merge cycle counts) eliminate per-token slice panic checks and stack spills while staying 100% safe Rust.
+- **Single-boundary `fearless_simd` dispatch**: Dispatching once per stream/block keeps entire loops inside `-C target-feature=+avx2` with single-instruction `vmovups ymm` copies, 3-instruction `lcp32` (`vpcmpeqb` + `vpmovmskb` + `tzcnt`), `_mm256_movemask_ps` `row_mask`, 11.9× faster AVX2 strided DELTA prefix-sums (`35.7 → 3.0 µs` on `walk64k` L13), and hardware `popcnt` / 32B flag scanning.
 - **Memory-level parallelism & cache geometry without `unsafe` prefetch**: Ring-buffered hash precomputation + 4-way unrolled safe read-burst cache warming (`PF_DIST = 32, PF_CHUNK = 128`) and fixed-size `LargeTables` specialization in L11 (**+48–103%** on Silesia, beating C++ across all 4 built-in fixtures), batched table probing in L12, interleaved `MultiLiveSet` + packed `ParseBook` CMOVs + `u16` top-level SA-IS in L6 (`1.27–1.49×` faster than C++), and staggered contiguous DP lanes (`LANE_STAGGER = 168`) in L13 (`-52%` cache misses vs C++ on `incomp1m`, eliminating 12-way L1d set thrashing).
-- **Remaining tracked optimization target**: `m77r-decode-entropy-huff-avx2` (final ~20–30% gap vs hand-written Entropy x86-64 ASM).
 
 ---
 
