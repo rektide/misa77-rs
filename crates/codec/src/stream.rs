@@ -2,8 +2,7 @@
 //!
 //! These types are zero-allocation and always available (including under
 //! `--no-default-features` / `#![no_std]`). They are shared across bounded-memory
-//! streaming state machines such as [`crate::heavy::BlockState`] and
-//! `heavy::StreamDecoder` (`#[cfg(feature = "alloc")]`).
+//! Heavy and Entropy block states and owning decoders.
 //!
 //! # Upstream Compatibility
 //!
@@ -23,7 +22,8 @@ pub struct StreamConfig {
     /// so any spec-valid single token (up to `R(0, 65536)`) always fits after a
     /// window slide. When `None`, defaults to `16 MiB` for Heavy Codebook A
     /// (`~32 MiB` total window) and `1 MiB` for Heavy Codebook S (`~1.1 MiB`
-    /// total window).
+    /// total window). Entropy defaults to `16 MiB`, with a minimum of one
+    /// whole `256 KiB` block.
     pub slab_size: Option<usize>,
 
     /// Optional hard cap on compressed bytes required for a single block
@@ -77,6 +77,19 @@ impl StreamConfig {
         self.max_output_size = Some(max_output_size);
         self
     }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) fn check_output_limit(self, hdr: crate::Header) -> Result<(), crate::Error> {
+        if let Some(limit) = self.max_output_size
+            && hdr.uncompressed_len > limit
+        {
+            return Err(crate::Error::OutputLimitExceeded {
+                declared: hdr.uncompressed_len,
+                limit: usize::try_from(limit).unwrap_or(usize::MAX),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Outcome of a single incremental sans-IO decode step.
@@ -110,7 +123,7 @@ pub enum Step {
 
     /// Decoded plaintext bytes are ready to be drained before continuing.
     ///
-    /// For `heavy::StreamDecoder` (`#[cfg(feature = "alloc")]`), read from
+    /// For `heavy::StreamDecoder` and `entropy::StreamDecoder`, read from
     /// `output()` and advance via `consume_output(n)`. For
     /// [`crate::heavy::BlockState`], drain the newly written range in `win` and
     /// slide the trailing `history_len()` bytes to `win[0..]` when the slab is full.

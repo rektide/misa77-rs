@@ -2,7 +2,7 @@
 //!
 //! Covers all three wire formats (**Light** levels `1–5`, **Heavy** level `6` with
 //! Codebooks A & S, and **Entropy** levels `11–13`), `.misa77` (`MSA7`) container
-//! framing, and zero-allocation incremental Heavy streaming ([`heavy::BlockState`]).
+//! framing, and incremental Heavy and Entropy streaming.
 //!
 //! # Upstream Compatibility
 //!
@@ -30,9 +30,10 @@
 //!   ([`Error::TrailingInput`]), unread Heavy block offset bytes, out-of-range Light match
 //!   codes (`0`, `30`, `31`), non-canonical header flag bits, and caller-capped
 //!   `DecodeConfig::max_output_size` before allocation.
-//! - **Sans-IO streaming & reusable workspaces:** Adds `heavy::BlockState` /
-//!   `heavy::StreamDecoder` incremental bounded-RAM Heavy streaming (and `io` streaming
-//!   adapters) plus reusable `Decoder` / `Encoder` workspaces not present in upstream `0.9.0`.
+//! - **Sans-IO streaming & reusable workspaces:** Heavy and Entropy each offer a
+//!   caller-owned `BlockState` and an owning `StreamDecoder`. Normal Entropy
+//!   requires its 80-byte EOF trailer up front. Reusable `Decoder` / `Encoder`
+//!   workspaces support whole-buffer callers.
 //!
 //! # Feature Tiers
 //!
@@ -44,7 +45,8 @@
 //!   [`heavy::BlockState`] decoding.
 //! - `--no-default-features --features alloc`: adds heap-backed helpers (`decode_vec`,
 //!   `encode_vec`), reusable `Decoder` / `Encoder` workspaces across all nine levels,
-//!   `heavy::StreamDecoder`, and `entropy` decoding/encoding without `std`.
+//!   `heavy::StreamDecoder`, `entropy::BlockState`, `entropy::StreamDecoder`
+//!   and Entropy decoding/encoding without `std`.
 //! - `std` (default): adds `io` (`Read`/`Write`, with bounded-RAM Heavy streaming),
 //!   `From<Error> for std::io::Error`, and runtime CPU feature detection for `simd`.
 //! - `simd`: enables safe runtime-dispatched AVX2/SSE2/NEON kernels via `fearless_simd`.

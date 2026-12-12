@@ -35,6 +35,7 @@ pub mod encode;
 pub mod huffman;
 pub mod huffman_enc;
 pub mod offset;
+pub mod stream;
 pub mod transform;
 pub mod writer;
 
@@ -45,6 +46,7 @@ pub use decode::{
 pub use encode::{
     EntropyEncodeScratch, encode_l11, encode_l12, encode_l12_scalar, encode_l13, encode_l13_scalar,
 };
+pub use stream::{BlockState, StreamDecoder};
 
 /// Raw prefix byte count stored at the end of every normal-mode Entropy stream.
 pub const PREFIX_SIZE: usize = 32;

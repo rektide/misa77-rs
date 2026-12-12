@@ -30,7 +30,7 @@ use crate::{
             count_new_commands, flags_ok, merge_offsets_scalar, merge_offsets_with_scratch,
             merge_tmp_len,
         },
-        transform::{delta_restore_block, delta_restore_block_scalar, sub_copy_scalar},
+        transform::{delta_restore_block_at, delta_restore_block_scalar, sub_copy_scalar},
     },
     error::{CorruptKind, Error},
     wire::{Format, HEADER_SIZE, Header},
@@ -340,7 +340,8 @@ fn decode_with_mode<const FAST: bool>(
             p += 1 + len;
         } else if mode <= MODE_SUB_DELTA {
             scratch.ensure_capacity(max_block_cap);
-            p = decode_coded_block::<FAST>(src, p, pend, dst, out, len, &mut repeat, scratch)?;
+            let block = parse_coded_header(src, p, pend, out as u64, len)?;
+            p = decode_coded_block::<FAST>(src, pend, block, dst, out, &mut repeat, scratch)?;
         } else {
             return Err(Error::Corrupt(CorruptKind::InvalidBlockMode(mode)));
         }
@@ -685,17 +686,50 @@ pub fn run_commands_fast<const SUB: bool, const CHECK_DIST: bool>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn decode_coded_block<const FAST: bool>(
+/// The entire block extent is known from at most 112 header bytes. Keep the
+/// same validation for inspection, incremental framing and whole-slice decode.
+pub(super) struct CodedBlock {
+    abs_out: u64,
+    len: usize,
+    mode: u8,
+    coded: u16,
+    strides_range: Range<usize>,
+    plain_size: [usize; STREAM_CNT],
+    stored_size: [usize; STREAM_CNT],
+    payload_start: usize,
+}
+
+impl CodedBlock {
+    pub(super) fn end(&self) -> usize {
+        self.payload_start + self.stored_size.iter().sum::<usize>()
+    }
+
+    // Don't ask a streaming caller to buffer ten arbitrary u24 lengths.
+    // Each of the 12 bit strings consumes at most 11 bits/symbol plus
+    // byte rounding, and a sparse table at most a flat table + bitmap.
+    pub(super) fn check_huffman_sizes(&self) -> Result<(), Error> {
+        for (&plain, &stored) in self.plain_size.iter().zip(&self.stored_size) {
+            let max = huffman::FLAT_TABLE_SIZE
+                + huffman::BITMAP_BYTES
+                + huffman::SIZE_FIELDS
+                + huffman::PAYLOAD_SPLIT
+                + (plain * huffman::MAX_CODE_LEN).div_ceil(8);
+            if stored > max {
+                return Err(Error::Corrupt(CorruptKind::InvalidHuffmanStream));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+pub(super) fn parse_coded_header(
     src: &[u8],
     mut p: usize,
     pend: usize,
-    dst: &mut [u8],
-    out: usize,
+    abs_out: u64,
     len: usize,
-    repeat: &mut usize,
-    scratch: &mut EntropyScratch,
-) -> Result<usize, Error> {
+) -> Result<CodedBlock, Error> {
     if pend - p < BLOCK_HEADER_SIZE {
         return Err(Error::InputTooShort {
             needed: p + BLOCK_HEADER_SIZE,
@@ -726,10 +760,9 @@ fn decode_coded_block<const FAST: bool>(
         return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
     }
 
-    let bs = out;
-    let be = out + len;
     let strides_range: Range<usize> = if (mode & MODE_DELTA) != 0 {
-        let cells = cell_count(bs, be);
+        let phase = abs_out as usize % CELL_SIZE;
+        let cells = cell_count(phase, phase + len);
         if pend - p < cells {
             return Err(Error::InputTooShort {
                 needed: p + cells,
@@ -778,6 +811,43 @@ fn decode_coded_block<const FAST: bool>(
         }
     }
 
+    Ok(CodedBlock {
+        abs_out,
+        len,
+        mode,
+        coded,
+        strides_range,
+        plain_size,
+        stored_size,
+        payload_start: p,
+    })
+}
+
+pub(super) fn decode_coded_block<const FAST: bool>(
+    src: &[u8],
+    pend: usize,
+    block: CodedBlock,
+    dst: &mut [u8],
+    bs: usize,
+    repeat: &mut usize,
+    scratch: &mut EntropyScratch,
+) -> Result<usize, Error> {
+    let CodedBlock {
+        abs_out,
+        len,
+        mode,
+        coded,
+        strides_range,
+        plain_size,
+        stored_size,
+        payload_start: mut p,
+    } = block;
+    let be = bs + len;
+    let lit_cnt = plain_size[S_LIT];
+    let o2_cnt = plain_size[S_O2L];
+    let o3_cnt = plain_size[S_O3L];
+    let wide_cnt = o2_cnt + o3_cnt;
+    let off_cnt = plain_size[S_O1] + wide_cnt;
     let mut locs = [StreamLoc::Src(0, 0); STREAM_CNT];
     {
         crate::zone!("entropy.decode.huffman");
@@ -966,7 +1036,7 @@ fn decode_coded_block<const FAST: bool>(
     if (mode & MODE_DELTA) != 0 {
         crate::zone!("entropy.decode.delta_restore");
         if FAST {
-            delta_restore_block(dst, bs, be, &src[strides_range]);
+            delta_restore_block_at(dst, bs, abs_out, len, &src[strides_range]);
         } else {
             delta_restore_block_scalar(dst, bs, be, &src[strides_range]);
         }
@@ -1047,89 +1117,16 @@ pub fn inspect_stream(src: &[u8]) -> Result<EntropyStats, Error> {
                 ..EntropyBlockStats::default()
             });
         } else if mode <= MODE_SUB_DELTA {
-            if pend - p < BLOCK_HEADER_SIZE {
-                return Err(Error::InputTooShort {
-                    needed: p + BLOCK_HEADER_SIZE,
-                    actual: pend,
-                });
+            let block = parse_coded_header(src, p, pend, out as u64, len)?;
+            p = block.end();
+            if p > pend {
+                return Err(Error::InputTooShort { needed: p, actual: pend });
             }
-            let cmd_cnt = read_u24_le(src, p + 1);
-            let lit_cnt = read_u24_le(src, p + 4);
-            let o1_cnt = read_u24_le(src, p + 7);
-            let o2_cnt = read_u24_le(src, p + 10);
-            let o3_cnt = read_u24_le(src, p + 13);
-            let coded = read_u16_le(src, p + 16);
-            p += BLOCK_HEADER_SIZE;
-
-            let wide_cnt = o2_cnt + o3_cnt;
-            let off_cnt = o1_cnt + wide_cnt;
-            if cmd_cnt < 1
-                || cmd_cnt > len
-                || lit_cnt > len
-                || off_cnt > cmd_cnt
-                || MIN_NEW_TOK_MATCH_LEN * off_cnt > len
-                || (coded >> STREAM_CNT) != 0
-            {
-                return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
-            }
-
-            let delta_strides = if (mode & MODE_DELTA) != 0 {
-                let cells = cell_count(out, out + len);
-                if pend - p < cells {
-                    return Err(Error::InputTooShort {
-                        needed: p + cells,
-                        actual: pend,
-                    });
-                }
-                let strides = src[p..p + cells].to_vec();
-                for &s in &strides {
-                    if s as usize > MAX_STRIDE {
-                        return Err(Error::Corrupt(CorruptKind::InvalidDeltaStride(s)));
-                    }
-                }
-                p += cells;
-                strides
-            } else {
-                Vec::new()
-            };
-
-            let plain_size: [usize; STREAM_CNT] = [
-                cmd_cnt,
-                lit_cnt,
-                o1_cnt,
-                o2_cnt,
-                o2_cnt,
-                o3_cnt,
-                o3_cnt,
-                o3_cnt,
-                off_cnt.div_ceil(8),
-                wide_cnt.div_ceil(8),
-            ];
-            let mut stored_size = plain_size;
-            for (s, &plain) in plain_size.iter().enumerate() {
-                if ((coded >> s) & 1) != 0 {
-                    if plain == 0 {
-                        return Err(Error::Corrupt(CorruptKind::InvalidBlockCounts));
-                    }
-                    if pend - p < CODED_SIZE_BYTES {
-                        return Err(Error::InputTooShort {
-                            needed: p + CODED_SIZE_BYTES,
-                            actual: pend,
-                        });
-                    }
-                    stored_size[s] = read_u24_le(src, p);
-                    p += CODED_SIZE_BYTES;
-                }
-            }
-            for &sz in &stored_size {
-                if pend - p < sz {
-                    return Err(Error::InputTooShort {
-                        needed: p + sz,
-                        actual: pend,
-                    });
-                }
-                p += sz;
-            }
+            let cmd_cnt = block.plain_size[S_CMD];
+            let lit_cnt = block.plain_size[S_LIT];
+            let o1_cnt = block.plain_size[S_O1];
+            let o2_cnt = block.plain_size[S_O2L];
+            let o3_cnt = block.plain_size[S_O3L];
 
             stats.coded_blocks += 1;
             stats.total_cmds += cmd_cnt as u64;
@@ -1141,13 +1138,13 @@ pub fn inspect_stream(src: &[u8]) -> Result<EntropyStats, Error> {
                 index,
                 output_len: len,
                 mode,
-                coded_mask: coded,
+                coded_mask: block.coded,
                 cmd_cnt,
                 lit_cnt,
                 o1_cnt,
                 o2_cnt,
                 o3_cnt,
-                delta_strides,
+                delta_strides: src[block.strides_range].to_vec(),
             });
         } else {
             return Err(Error::Corrupt(CorruptKind::InvalidBlockMode(mode)));
@@ -1435,6 +1432,30 @@ mod tests {
             .unwrap_or_else(|e| panic!("[{name}] decode_scalar failed: {e:?}"));
         assert_eq!(written_s, n);
         assert_eq!(dst, dst_scalar, "[{name}] fast vs scalar mismatch");
+
+        let mut dec = crate::entropy::StreamDecoder::new(
+            Header::parse(&stream).unwrap(),
+            stream[stream.len() - RAW_SIZE..].try_into().unwrap(),
+            crate::StreamConfig::default(),
+        )
+        .unwrap();
+        let mut body = &stream[HEADER_SIZE..stream.len() - RAW_SIZE];
+        let mut out = 0;
+        while !dec.is_done() {
+            let p = dec.step(body).unwrap();
+            assert!(!matches!(p.status, crate::Step::NeedInput { .. }));
+            body = &body[p.consumed..];
+            let count = dec.output().len();
+            assert_eq!(
+                dec.output(),
+                &expected[out..out + count],
+                "[{name}] streaming"
+            );
+            out += count;
+            dec.consume_output(count);
+        }
+        assert_eq!(out, n);
+        dec.finish(body).unwrap();
 
         // Verify inspect_stream succeeds on valid stream.
         let stats = inspect_stream(&stream)

@@ -612,7 +612,7 @@ impl StreamDecoder {
     /// - [`Error::OutputLimitExceeded`] if `cfg.max_output_size` is set and
     ///   `hdr.uncompressed_len` exceeds it.
     pub fn new(hdr: Header, cfg: StreamConfig) -> Result<Self, Error> {
-        Self::check_output_limit(hdr, cfg)?;
+        cfg.check_output_limit(hdr)?;
         let state = BlockState::new(hdr)?;
         let (slab_size, win_len) = Self::window_layout(&state, cfg);
         Ok(Self {
@@ -635,7 +635,7 @@ impl StreamDecoder {
     /// - [`Error::OutputLimitExceeded`] if `self.config().max_output_size` is
     ///   set and `hdr.uncompressed_len` exceeds it.
     pub fn reset(&mut self, hdr: Header) -> Result<(), Error> {
-        Self::check_output_limit(hdr, self.cfg)?;
+        self.cfg.check_output_limit(hdr)?;
         let state = BlockState::new(hdr)?;
         let (slab_size, win_len) = Self::window_layout(&state, self.cfg);
         self.state = state;
@@ -776,18 +776,6 @@ impl StreamDecoder {
     #[must_use]
     pub const fn config(&self) -> StreamConfig {
         self.cfg
-    }
-
-    fn check_output_limit(hdr: Header, cfg: StreamConfig) -> Result<(), Error> {
-        if let Some(limit) = cfg.max_output_size
-            && hdr.uncompressed_len > limit
-        {
-            return Err(Error::OutputLimitExceeded {
-                declared: hdr.uncompressed_len,
-                limit: usize::try_from(limit).unwrap_or(usize::MAX),
-            });
-        }
-        Ok(())
     }
 
     fn window_layout(state: &BlockState, cfg: StreamConfig) -> (usize, usize) {

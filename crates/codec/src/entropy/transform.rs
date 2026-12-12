@@ -243,19 +243,20 @@ pub fn delta_restore_cell_portable(dst: &mut [u8], start: usize, end: usize, str
 
 /// Fast portable DELTA block restoration over all cells intersecting `[bs, be)`.
 pub fn delta_restore_block_portable(dst: &mut [u8], bs: usize, be: usize, strides: &[u8]) {
-    if bs >= be {
-        return;
-    }
-    let c0 = bs / CELL_SIZE;
-    let mut c = c0;
-    while c * CELL_SIZE < be {
-        let stride = strides[c - c0] as usize;
+    restore_portable_at(dst, bs, be, bs % CELL_SIZE, strides);
+}
+
+fn restore_portable_at(dst: &mut [u8], mut start: usize, end: usize, phase: usize, strides: &[u8]) {
+    let mut cut = start + (CELL_SIZE - phase);
+    let mut i = 0;
+    while start < end {
+        let stride = strides[i] as usize;
         if stride > 0 {
-            let b = bs.max(c * CELL_SIZE);
-            let e = be.min((c + 1) * CELL_SIZE);
-            delta_restore_cell_portable(dst, b, e, stride);
+            delta_restore_cell_portable(dst, start, cut.min(end), stride);
         }
-        c += 1;
+        start = cut;
+        cut += CELL_SIZE;
+        i += 1;
     }
 }
 
@@ -265,14 +266,43 @@ pub fn delta_restore_block_portable(dst: &mut [u8], bs: usize, be: usize, stride
 /// `--features simd`, and otherwise uses [`delta_restore_block_portable`].
 #[inline]
 pub fn delta_restore_block(dst: &mut [u8], bs: usize, be: usize, strides: &[u8]) {
+    delta_restore_block_at(dst, bs, bs as u64, be.saturating_sub(bs), strides);
+}
+
+/// Restore `len` DELTA bytes at `dst[buf_bs..]`, cutting cells at absolute
+/// stream positions rather than offsets in a possibly shifted history window.
+///
+/// `abs_bs` is the stream position of `dst[buf_bs]`. Supply one stride in
+/// `0..=32` per intersected 4 KiB cell and retain the preceding stride bytes.
+#[inline]
+pub fn delta_restore_block_at(
+    dst: &mut [u8],
+    buf_bs: usize,
+    abs_bs: u64,
+    len: usize,
+    strides: &[u8],
+) {
+    if len == 0 {
+        return;
+    }
+    // Rebase the slice so the existing SIMD kernels see the correct cell
+    // phase. Only the low bits of the absolute position matter, even on wasm32.
     #[cfg(feature = "simd")]
     {
-        crate::simd::delta_restore_block(dst, bs, be, strides);
+        let skip = buf_bs.wrapping_sub(abs_bs as usize) % CELL_SIZE;
+        if skip == 0 || buf_bs >= skip + MAX_STRIDE {
+            let bs = buf_bs - skip;
+            return crate::simd::delta_restore_block(&mut dst[skip..], bs, bs + len, strides);
+        }
     }
-    #[cfg(not(feature = "simd"))]
-    {
-        delta_restore_block_portable(dst, bs, be, strides);
-    }
+    // Also covers callers retaining too little history to rebase the slice.
+    restore_portable_at(
+        dst,
+        buf_bs,
+        buf_bs + len,
+        abs_bs as usize % CELL_SIZE,
+        strides,
+    );
 }
 
 #[cfg(test)]
@@ -280,6 +310,23 @@ mod tests {
     use alloc::{vec, vec::Vec};
 
     use super::*;
+
+    #[test]
+    fn delta_cell_cuts_follow_stream_position_after_a_slide() {
+        let strides = [7, 1, 32, 0, 3];
+        for phase in [0, 32, 4095] {
+            let bs = 2 * CELL_SIZE + phase;
+            let len = 3 * CELL_SIZE + 137;
+            let mut full: Vec<_> = (0..bs + len).map(|i| (i ^ (i >> 5)) as u8).collect();
+            let original = full.clone();
+            delta_restore_block_scalar(&mut full, bs, bs + len, &strides);
+            for retained in [32, 97, CELL_SIZE + 17] {
+                let mut win = original[bs - retained..].to_vec();
+                delta_restore_block_at(&mut win, retained, (1 << 35) + bs as u64, len, &strides);
+                assert_eq!(win, full[bs - retained..]);
+            }
+        }
+    }
 
     #[test]
     fn delta_restore_roundtrips_all_strides_and_edge_cells() {

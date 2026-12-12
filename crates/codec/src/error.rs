@@ -42,6 +42,8 @@ pub enum Error {
     },
     /// Stream header flags byte is invalid.
     InvalidFlags(u8),
+    /// Streaming Entropy requires an EOF trailer exactly when the output exceeds 128 bytes.
+    InvalidEntropyTrailer,
     /// Declared uncompressed size exceeds `MAX_SRC_SIZE` or `usize::MAX`.
     UncompressedSizeTooLarge(u64),
     /// Declared uncompressed size exceeds caller's configured safety limit.
@@ -150,6 +152,10 @@ impl fmt::Display for Error {
                 )
             }
             Self::InvalidFlags(flags) => write!(f, "invalid stream flags: 0x{flags:02x}"),
+            Self::InvalidEntropyTrailer => write!(
+                f,
+                "provide an 80-byte Entropy trailer only for streams larger than 128 bytes"
+            ),
             Self::UncompressedSizeTooLarge(n) => {
                 write!(f, "declared uncompressed size too large: {n}")
             }
