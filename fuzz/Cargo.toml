@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-misa77 = { path = "../crates/codec", features = ["std", "simd"] }
+misa77 = { package = "misa77-rs", path = "../crates/codec", features = ["std", "simd"] }
 
 [[bin]]
 name = "decode_light"

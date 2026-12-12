@@ -2,9 +2,12 @@
 name = "misa77-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Command-line codec and profiling driver for misa77 0.9.0 streams and .misa77 containers."
+description = "Compress, decompress, verify and inspect misa77 files and raw streams from the command line."
+keywords = ["compression", "misa77", "lossless", "cli"]
+categories = ["command-line-utilities", "compression"]
 
 [[bin]]
 name = "misa77"

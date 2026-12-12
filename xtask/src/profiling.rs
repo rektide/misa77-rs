@@ -43,7 +43,7 @@ impl Process {
 pub(crate) fn build_bench_exe(sh: &Shell, profile: Option<&str>, simd: bool) -> Result<PathBuf> {
     let mut c = cmd!(
         sh,
-        "cargo bench -p misa77 --bench codec --no-run --message-format=json-render-diagnostics"
+        "cargo bench -p misa77-rs --bench codec --no-run --message-format=json-render-diagnostics"
     );
     if let Some(p) = profile {
         c = c.args(["--profile", p]);

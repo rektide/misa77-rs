@@ -1,12 +1,19 @@
 [package]
-name = "misa77"
+name = "misa77-rs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure, safe, sans-IO Rust implementation of the misa77 0.9.0 compression format."
+description = "Safe Rust compression and decompression for misa77, with streaming decode, optional SIMD and a no_std core."
 keywords = ["compression", "misa77", "lossless", "codec", "no-std"]
 categories = ["compression", "encoding", "no-std"]
+
+[lib]
+name = "misa77"
+
+[package.metadata.docs.rs]
+features = ["simd"]
 
 [features]
 default = ["std"]
@@ -27,3 +34,4 @@ criterion = { workspace = true }
 [[bench]]
 name = "codec"
 harness = false
+required-features = ["alloc"]

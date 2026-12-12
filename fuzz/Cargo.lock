@@ -76,18 +76,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "misa77"
-version = "0.1.0"
-dependencies = [
- "fearless_simd",
-]
-
-[[package]]
 name = "misa77-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "misa77",
+ "misa77-rs",
+]
+
+[[package]]
+name = "misa77-rs"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
 ]
 
 [[package]]
