@@ -7,6 +7,7 @@
 //! - `compare-cpp`: paired warm-memory or tmpfs CLI comparison against C++ ASM=ON & ASM=OFF
 //! - `comparison-report`: verified warm-memory Silesia scorecard and regression comparison
 
+mod fuzz;
 mod oracle;
 mod profiling;
 
@@ -24,6 +25,12 @@ use xshell::{Shell, cmd};
 #[derive(Parser)]
 #[command(name = "cargo xtask", about = "misa77-rs oracle, bench, perf, and Tracy automation")]
 enum Task {
+    /// Check the frozen seeds and run all five nightly libFuzzer targets.
+    FuzzSmoke {
+        /// libFuzzer run budget per target (includes corpus initialization).
+        #[arg(long, default_value = "2000")]
+        runs: NonZeroU32,
+    },
     /// Build pinned upstream C++ misa77 (ASM=ON & ASM=OFF) and materialize frozen streams.
     Oracle {
         /// Path to upstream misa77 C++ checkout (defaults to $MISA77_REF_DIR or ~/archive/...).
@@ -229,6 +236,7 @@ fn main() -> Result<()> {
     );
 
     match task {
+        Task::FuzzSmoke { runs } => fuzz::smoke(&sh, workspace, &target, runs),
         Task::Oracle {
             ref_dir,
             levels,
