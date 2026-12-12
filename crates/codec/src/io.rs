@@ -387,7 +387,7 @@ mod tests {
     impl Read for ChunkedReader<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.calls += 1;
-            if self.calls % 5 == 0 {
+            if self.calls.is_multiple_of(5) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated eintr"));
             }
             if self.pos >= self.data.len() {
@@ -429,7 +429,7 @@ mod tests {
     impl Write for TinyWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.calls += 1;
-            if self.calls % 7 == 0 {
+            if self.calls.is_multiple_of(7) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated eintr"));
             }
             let take = buf.len().min(self.max_write);

@@ -1592,14 +1592,14 @@ mod tests {
         // 40 short sequences in prefix (hitting 4-seq prefix groups), with an extended lit at each slot 0..4.
         let mut seq_idx = 0usize;
         while out_len < MAX_DIS + 8_192 {
-            let ll = if seq_idx % 25 == 0 {
+            let ll = if seq_idx.is_multiple_of(25) {
                 7 + (seq_idx % 40)
             } else {
                 seq_idx % 7
             };
             let lits: Vec<u8> = (0..ll).map(|_| next_byte()).collect();
             let avail = out_len + ll;
-            let dist = if avail >= MAX_DIS && seq_idx % 5 == 0 {
+            let dist = if avail >= MAX_DIS && seq_idx.is_multiple_of(5) {
                 MAX_DIS
             } else {
                 (MIN_DIS + (seq_idx * 17) % 1024).min(avail)
@@ -1696,9 +1696,9 @@ mod tests {
         let boundary_lens = [7usize, 15, 16, 17, 31, 32, 33, 261, 262, 517];
         let mut idx = 0usize;
         while out_len < MAX_DIS + 2_048 {
-            let ll = if idx % 3 == 0 {
+            let ll = if idx.is_multiple_of(3) {
                 boundary_lens[(idx / 3) % boundary_lens.len()]
-            } else if idx % 2 == 0 {
+            } else if idx.is_multiple_of(2) {
                 7 + (idx % 26) // inline ext-lit 7..=32
             } else {
                 idx % 7

@@ -941,7 +941,7 @@ mod tests {
             let mut r3 = c3;
             let mut step = 0usize;
             while r1 + r2 + r3 > 0 {
-                if r1 > 0 && (step % 3 == 0 || (r2 == 0 && r3 == 0)) {
+                if r1 > 0 && (step.is_multiple_of(3) || (r2 == 0 && r3 == 0)) {
                     mid.push(1);
                     r1 -= 1;
                 } else if r2 > 0 && (step % 3 == 1 || r3 == 0) {

@@ -1370,9 +1370,9 @@ mod tests {
             }
             let mut stored: [Vec<u8>; STREAM_CNT] = core::array::from_fn(|_| Vec::new());
             let mut map = 0u32;
-            for s in 0..STREAM_CNT {
+            for (s, bytes) in stored.iter_mut().enumerate() {
                 let code = ((self.coded >> s) & 1) != 0 && !self.st[s].is_empty();
-                stored[s] = if code {
+                *bytes = if code {
                     Self::huffman_8bit(&self.st[s])
                 } else {
                     self.st[s].clone()
@@ -1840,14 +1840,14 @@ mod tests {
                     let at = b.out.len();
                     // Alternate between short distances (<= 65_535), exact 65_535 / 65_536 boundary,
                     // and far (> 65_535) 3-byte distances once past 70 KiB.
-                    let dis = if at > 70_000 && i % 11 == 0 {
+                    let dis = if at > 70_000 && i.is_multiple_of(11) {
                         65_536 + (i * 137) % (at - 65_536)
                     } else if at > 65_536 && i % 11 == 5 {
                         65_535
                     } else {
                         32 + (i * 251 + at * 3) % (at - 31).min(65_500)
                     };
-                    if i % 3 == 0 {
+                    if i.is_multiple_of(3) {
                         let (lit, mlen) = n_entries[i % n_entries.len()];
                         assert!(b.tok(EntropyKind::N, lit, mlen, dis));
                     } else {

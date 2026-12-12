@@ -75,7 +75,7 @@ impl HeavyPackTables {
                 // is strictly literal-only or match-only, and has a multiple-of-32 length.
                 assert!(ob == 0);
                 assert!((e.lit == 0) != (e.len == 0));
-                assert!(e.lit % 32 == 0 && e.len % 32 == 0);
+                assert!(e.lit.is_multiple_of(32) && e.len.is_multiple_of(32));
                 pack[c] = 1u64 << 31;
             } else {
                 assert!(e.lit <= HEAVY_DEC_LITERAL_COPY as u32);

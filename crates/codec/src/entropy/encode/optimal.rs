@@ -1572,13 +1572,13 @@ fn byte_prices(c: &OptStreamCode, out: &mut [u32; 256]) {
         out.fill(8 * OptPriceTable::UNIT);
     } else {
         let huf_time = time_price(CYC_HUF);
-        for a in 0..256 {
-            let bits = if c.len[a] != 0 {
-                f64::from(c.len[a])
+        for (price, &len) in out.iter_mut().zip(&c.len) {
+            let bits = if len != 0 {
+                f64::from(len)
             } else {
                 UNSEEN_BITS
             };
-            out[a] = (bits * f64::from(OptPriceTable::UNIT)) as u32 + huf_time;
+            *price = (bits * f64::from(OptPriceTable::UNIT)) as u32 + huf_time;
         }
     }
 }
