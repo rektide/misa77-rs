@@ -2,11 +2,14 @@
 
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg)](crates/codec/src/lib.rs)
 [![no_std](https://img.shields.io/badge/no__std-supported-blue.svg)](crates/codec/src/lib.rs)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A pure, safe, sans-IO Rust implementation of the **[misa77 0.9.0](https://github.com/welcome-to-the-sunny-side/misa77/tree/8abad1d7ef6ba3a2ebac0277654f512f3334e017)** lossless compression format — all three wire formats (**Light**, **Heavy**, **Entropy**), all **nine public encoder levels** (`1–6`, `11–13`), `.misa77` (`MSA7`) container framing, runtime-dispatched safe SIMD via `fearless_simd`, and day-one `perf` / Tracy 0.15 / C++ oracle automation.
 
-Pinned upstream reference: **`welcome-to-the-sunny-side/misa77` at `8abad1d7ef6ba3a2ebac0277654f512f3334e017`**. Building `misa77` and `misa77-cli` requires no C++ compiler or `libmisa77`.
+Pinned upstream reference: **`welcome-to-the-sunny-side/misa77` at `8abad1d7ef6ba3a2ebac0277654f512f3334e017`**. The codec and CLI require Rust 1.89 or newer. Default builds need no C++ compiler or `libmisa77`.
+
+The library package is **`misa77-rs`**; its Rust import is `misa77`.
+The **`misa77-cli`** package installs the `misa77` command.
 
 ## Highlights
 
@@ -26,11 +29,11 @@ Pinned upstream reference: **`welcome-to-the-sunny-side/misa77` at `8abad1d7ef6b
 
 | Crate | Path | Role |
 | --- | --- | --- |
-| `misa77` | [`crates/codec`](crates/codec) | Sans-IO `#![no_std]` core: wire/`MSA7` framing, Light/Heavy/Entropy decoders & 9 encoders, reusable SA-IS (`suffix::sais`), optional `simd` and `tracy` |
+| `misa77-rs` | [`crates/codec`](crates/codec) | Sans-IO `#![no_std]` core: wire/`MSA7` framing, Light/Heavy/Entropy decoders & 9 encoders, reusable SA-IS (`suffix::sais`), optional `simd` and `tracy` |
 | `misa77-cli` | [`crates/cli`](crates/cli) | `misa77` CLI (`compress`, `decompress`, `test`, `inspect`, `bench-raw`), `simd` on by default (`--no-default-features` for scalar), atomic non-clobbering file writes, `--wait-for-tracy` |
 | `xtask` | [`xtask`](xtask) | Automation for pinned C++ `oracle`, bidirectional `interop`, Criterion `bench`, `compare-cpp`, Silesia `comparison-report`, Linux `perf`, and Tracy 0.15 capture |
 
-### Cargo Features (`misa77`)
+### Cargo Features (`misa77-rs`)
 
 | Feature | Default | Dependencies | Purpose |
 | --- | :---: | --- | --- |
@@ -42,6 +45,11 @@ Pinned upstream reference: **`welcome-to-the-sunny-side/misa77` at `8abad1d7ef6b
 ## Quick Start
 
 ### Rust Library (Sans-IO)
+
+```toml
+[dependencies]
+misa77 = { package = "misa77-rs", version = "0.1" }
+```
 
 ```rust
 use misa77::{DecodeConfig, EncodeConfig, Encoder, Decoder, Level, compress_bound, decode_into};
@@ -68,6 +76,8 @@ assert_eq!(out, input);
 ```
 
 ### CLI
+
+Install with `cargo install --locked misa77-cli` or build from this checkout:
 
 ```sh
 # Build release CLI (enables runtime-dispatched safe SIMD by default; add --no-default-features for pure scalar)
@@ -242,12 +252,12 @@ cargo xtask tracy --fixture walk64k --level 13 --repeats 200 --simd
 ### Conformance & `#![no_std]` Checks
 
 ```sh
-cargo check -p misa77 --no-default-features
-cargo check -p misa77 --no-default-features --features alloc
+cargo check -p misa77-rs --no-default-features
+cargo check -p misa77-rs --no-default-features --features alloc
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --all-targets --features misa77/simd -- -D warnings
+cargo clippy --workspace --all-targets --features misa77-rs/simd -- -D warnings
 cargo nextest run --workspace --release
-cargo nextest run --workspace --release --features misa77/simd
+cargo nextest run --workspace --release --features misa77-rs/simd
 ```
 
 ## Documentation & Design Assets
@@ -257,9 +267,10 @@ cargo nextest run --workspace --release --features misa77/simd
 | [Codec walkthrough](design/port/codec0.gpt62a.md) | Step-by-step trace of Light, Heavy, and Entropy wire formats, the nine encoders, and Fearless SIMD invariants |
 | [Workspace & profiling spine](design/architecture/workspace0.md) | Sans-IO crate decomposition, feature matrix, and day-one perf/Tracy/oracle architecture |
 | [BlockState sans-IO ADR](design/architecture/blockstate-adr0.md) | Architecture Decision Record evaluating incremental Heavy/Entropy `BlockState` and `StreamDecoder`/`StreamEncoder` APIs |
-| [Differential fuzz design](design/quality/fuzz-targets0.gpt62a.md) | Proposed five-target fuzz suite, seed inventory, resource bounds, and smoke gate |
+| [Differential fuzz tests](fuzz/README.md) | Five targets, [design and seed selection](design/quality/fuzz-targets0.gpt62a.md), and `cargo xtask fuzz-smoke --runs 2000` |
+| [Publishing](PUBLISHING.md) | Prepare both packages with `rolling-plz` and verify them together with Cargo |
 | [Beads issue catalog](.beads/issues.jsonl) | Semantic ticket & epic roadmap (`m77r-core`, `m77r-decode-*`, `m77r-encode-*`, `m77r-quality`) |
 
 ## License
 
-Licensed under the [MIT License](Cargo.toml), matching upstream [welcome-to-the-sunny-side/misa77](https://github.com/welcome-to-the-sunny-side/misa77).
+Licensed under the [MIT License](LICENSE), matching upstream [welcome-to-the-sunny-side/misa77](https://github.com/welcome-to-the-sunny-side/misa77).
