@@ -1,0 +1,14 @@
+[workspace]
+release = false # Opt in only the public crates below.
+git_tag_enable = false
+git_release_enable = false
+
+[[package]]
+name = "misa77"
+release = true
+version_group = "misa77"
+
+[[package]]
+name = "misa77-cli"
+release = true
+version_group = "misa77"
