@@ -6,20 +6,15 @@ resource: /PUBLISHING.md
 status: draft
 updated: { at: 2026-12-12, by: "model:openai/gpt-6.2-sol" }
 sources:
-  - { resource: "opencode://ses_d962d983effeLHPYLPO2S4eK1S", title: "Integrated the registry release of rolling-plz and checked the crates.io names" }
+  - { resource: "opencode://ses_d962d983effeLHPYLPO2S4eK1S", title: "Integrated the registry release of rolling-plz and verified the misa77-rs and misa77-cli release configuration" }
   - { resource: /rolling-plz.toml, title: "Release package selection and lockstep version group" }
-  - { resource: "https://crates.io/crates/misa77/0.1.0", title: "Existing crates.io release under the codec's intended name" }
 ---
 
 # Publishing the misa77 Rust crates
 
-**First publish is blocked on the codec name.** [`misa77@0.1.0` on
-crates.io](https://crates.io/crates/misa77/0.1.0) is from
-[`imazen/misa77`](https://github.com/imazen/misa77). A first release of this
-project at `0.1.0` needs an available codec name. Update the Cargo package and
-dependency declarations, [rolling-plz.toml](rolling-plz.toml), and the package
-arguments below when the name is settled. Check the final names against the
-registry from the checkout with `cargo info --registry crates-io <name>`.
+Publish `misa77-rs` (codec) and `misa77-cli` (CLI) in lockstep using
+[rolling-plz.toml](rolling-plz.toml). The Rust library and the CLI executable
+are both named `misa77`.
 
 ## Prepare the release
 
@@ -40,7 +35,7 @@ Use explicit package names. Cargo can dry-run both crates together, building
 the CLI against the packaged codec:
 
 ```sh
-cargo publish --registry crates-io --dry-run --locked -p misa77 -p misa77-cli
+cargo publish --registry crates-io --dry-run --locked -p misa77-rs -p misa77-cli
 ```
 
 After the dry run passes, authenticate with `cargo login` if needed. The
@@ -48,7 +43,7 @@ crates.io token needs `publish-new` for new crates and `publish-update` for
 subsequent versions. Publish the same revision:
 
 ```sh
-cargo publish --registry crates-io --locked -p misa77 -p misa77-cli
+cargo publish --registry crates-io --locked -p misa77-rs -p misa77-cli
 ```
 
 Cargo uploads the codec first. If only the codec succeeds, wait until that

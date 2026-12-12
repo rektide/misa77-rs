@@ -4,11 +4,11 @@ git_tag_enable = false
 git_release_enable = false
 
 [[package]]
-name = "misa77"
+name = "misa77-rs"
 release = true
-version_group = "misa77"
+version_group = "misa77-rs"
 
 [[package]]
 name = "misa77-cli"
 release = true
-version_group = "misa77"
+version_group = "misa77-rs"
