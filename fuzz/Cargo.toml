@@ -1,0 +1,49 @@
+[package]
+name = "misa77-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+misa77 = { path = "../crates/codec", features = ["std", "simd"] }
+
+[[bin]]
+name = "decode_light"
+path = "fuzz_targets/decode_light.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_heavy"
+path = "fuzz_targets/decode_heavy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_entropy"
+path = "fuzz_targets/decode_entropy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_container"
+path = "fuzz_targets/decode_container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
