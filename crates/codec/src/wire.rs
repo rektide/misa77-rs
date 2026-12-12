@@ -389,6 +389,13 @@ pub struct DecodeConfig {
 impl DecodeConfig {
     /// Validate a parsed header against this configuration and return `usize` length.
     pub fn checked_len(self, hdr: Header) -> Result<usize, Error> {
+        self.check_output_limit(hdr)?;
+        hdr.uncompressed_len_usize()
+    }
+
+    /// Check a parsed header against the configured output cap without
+    /// requiring the complete stream length to fit in one `usize` buffer.
+    pub fn check_output_limit(self, hdr: Header) -> Result<(), Error> {
         if let Some(limit) = self.max_output_size
             && hdr.uncompressed_len > limit as u64
         {
@@ -397,7 +404,7 @@ impl DecodeConfig {
                 limit,
             });
         }
-        hdr.uncompressed_len_usize()
+        Ok(())
     }
 }
 

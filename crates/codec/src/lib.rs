@@ -47,7 +47,8 @@
 //!   `encode_vec`), reusable `Decoder` / `Encoder` workspaces across all nine levels,
 //!   `heavy::StreamDecoder`, `entropy::BlockState`, `entropy::StreamDecoder`
 //!   and Entropy decoding/encoding without `std`.
-//! - `std` (default): adds `io` (`Read`/`Write`, with bounded-RAM Heavy streaming),
+//! - `std` (default): adds `io` (`Read`/`Write`, with bounded-RAM Heavy streaming
+//!   and seekable Entropy streaming),
 //!   `From<Error> for std::io::Error`, and runtime CPU feature detection for `simd`.
 //! - `simd`: enables safe runtime-dispatched AVX2/SSE2/NEON kernels via `fearless_simd`.
 //! - `tracy`: enables coarse static localhost Tracy 0.15.0 profiling zones.

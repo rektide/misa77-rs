@@ -1339,6 +1339,33 @@ mod tests {
     }
 
     #[test]
+    fn sub_kib_block_expands_past_32_mib_in_a_256k_slab() {
+        // Codebook S: L(64), S(0,32) at distance 47, then 512 R(0,65536).
+        let mut block = vec![2, 2, 0, 1, 0, 0, 96, 0, 0, 6, 58];
+        block.extend_from_slice(&[28; 512]);
+        block.push(47 - MIN_DIS as u8);
+        block.extend_from_slice(&[0x5a; 96]);
+        assert!(block.len() < 1024);
+        let hdr = Header {
+            format: Format::Heavy(HeavyCodebook::S),
+            uncompressed_len: (32 << 20) + 128,
+        };
+        let mut dec =
+            StreamDecoder::new(hdr, StreamConfig::new().with_slab_size(256 << 10)).unwrap();
+        let mut written = 0;
+        while !dec.is_done() {
+            let p = dec.step(&block).unwrap();
+            assert_eq!(p.consumed, if dec.is_done() { block.len() } else { 0 });
+            assert!((1..=256 << 10).contains(&dec.output().len()));
+            assert!(dec.output().iter().all(|&byte| byte == 0x5a));
+            written += dec.output().len() as u64;
+            dec.consume_output(dec.output().len());
+        }
+        dec.finish(&[]).unwrap();
+        assert_eq!(written, hdr.uncompressed_len);
+    }
+
+    #[test]
     fn raw_literal_blocks_and_empty_blocks_stream_across_slabs() {
         // Multi-block stream with empty (0,0,0) block + 400 KiB raw literal block (tok_cnt == 0)
         // decoded inside a 128 KiB slab!
