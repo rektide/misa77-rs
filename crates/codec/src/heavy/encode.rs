@@ -1610,7 +1610,7 @@ pub fn encode_l6(
 ) -> Result<usize, Error> {
     #[cfg(feature = "simd")]
     {
-        let level = fearless_simd::Level::new();
+        let level = crate::simd::level();
         fearless_simd::dispatch!(level, simd => {
             encode_l6_with(src, dst, scratch, crate::light::encode::SimdLcp(simd))
         })
@@ -2041,7 +2041,7 @@ mod tests {
     #[cfg(feature = "simd")]
     #[test]
     fn simd_mismatch48_matches_scalar_oracle() {
-        let level = fearless_simd::Level::new();
+        let level = crate::simd::level();
         fearless_simd::dispatch!(level, simd => {
             let a = [0x3Cu8; 48];
             assert_eq!(crate::simd::mismatch48(simd, &a, &a), 0);

@@ -821,7 +821,7 @@ fn decode_fast_main_loop(
     }
 
     #[cfg(feature = "simd")]
-    let token: DispatchToken = fearless_simd::Level::new();
+    let token: DispatchToken = crate::simd::level();
     #[cfg(not(feature = "simd"))]
     let token: DispatchToken = ();
 

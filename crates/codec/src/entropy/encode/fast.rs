@@ -778,7 +778,7 @@ pub fn encode_l11(
 
     #[cfg(feature = "simd")]
     {
-        let level = fearless_simd::Level::new();
+        let level = crate::simd::level();
         if src.len() > MAX_THRESHOLD {
             Ok(fearless_simd::dispatch!(level, simd => {
                 encode_l11_large(src, dst, scratch, crate::light::encode::SimdLcp(simd))

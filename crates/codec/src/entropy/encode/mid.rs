@@ -1313,7 +1313,7 @@ pub fn encode_l12(
 ) -> Result<usize, Error> {
     #[cfg(feature = "simd")]
     {
-        let level = fearless_simd::Level::new();
+        let level = crate::simd::level();
         fearless_simd::dispatch!(level, simd => {
             encode_l12_with(src, dst, scratch, crate::light::encode::SimdLcp(simd))
         })

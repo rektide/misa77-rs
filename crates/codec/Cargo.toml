@@ -19,7 +19,7 @@ features = ["simd"]
 default = ["std"]
 alloc = []
 std = ["alloc", "fearless_simd?/std"]
-simd = ["dep:fearless_simd"]
+simd = ["dep:fearless_simd", "fearless_simd/libm"]
 tracy = ["std", "dep:tracy-client", "dep:tracy-client-sys"]
 test-fixtures = ["alloc"]
 

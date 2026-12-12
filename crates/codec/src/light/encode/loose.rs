@@ -234,7 +234,7 @@ impl LooseKernel for Avx2Kernel {
 pub fn encode_l3(src: &[u8], dst: &mut [u8], scratch: &mut EncodeScratch) -> Result<usize, Error> {
     #[cfg(feature = "simd")]
     {
-        let level = fearless_simd::Level::new();
+        let level = crate::simd::level();
         #[cfg(target_arch = "x86_64")]
         if let Some(avx2) = level.as_avx2() {
             use fearless_simd::Simd;

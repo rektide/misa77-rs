@@ -254,6 +254,7 @@ cargo xtask tracy --fixture walk64k --level 13 --repeats 200 --simd
 ```sh
 cargo check -p misa77-rs --no-default-features
 cargo check -p misa77-rs --no-default-features --features alloc
+cargo check -p misa77-rs --no-default-features --features alloc,simd
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --features misa77-rs/simd -- -D warnings
 cargo nextest run --workspace --release

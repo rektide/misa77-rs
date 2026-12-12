@@ -48,7 +48,8 @@ for window sizing, non-seekable inputs and partial output on error.
 - **`std`** (default) enables `Read`/`Write` adapters and `alloc`.
 - **`alloc`** enables all levels, Entropy, reusable workspaces and owning
   stream decoders without requiring `std`.
-- **`simd`** enables safe SIMD kernels with runtime dispatch under `std`.
+- **`simd`** enables safe SIMD kernels with runtime dispatch under `std`
+  and the target's baseline instruction set under `no_std`.
 - **`tracy`** enables profiling zones.
 - With all features disabled, the `no_std` core still supports header
   inspection, Light and Heavy slice decoding, and `heavy::BlockState`

@@ -654,7 +654,7 @@ pub fn run_commands_fast<const SUB: bool, const CHECK_DIST: bool>(
 ) -> Result<(), Error> {
     #[cfg(feature = "simd")]
     {
-        let level = fearless_simd::Level::new();
+        let level = crate::simd::level();
         fearless_simd::dispatch!(
             level,
             simd => run_commands_fast_with::<SUB, CHECK_DIST, _>(

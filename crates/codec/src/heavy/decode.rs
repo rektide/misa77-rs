@@ -833,7 +833,7 @@ fn decode_fast_block<const IS_TABLE_S: bool>(
     let n = dst.len();
     #[cfg(feature = "simd")]
     {
-        let level = fearless_simd::Level::new();
+        let level = crate::simd::level();
         let _ = fearless_simd::dispatch!(level, simd => {
             decode_fast_block_with::<IS_TABLE_S, false, _>(
                 src,
@@ -882,7 +882,7 @@ pub(crate) fn decode_fast_block_chunk<const IS_TABLE_S: bool>(
 ) -> Result<BlockChunkStatus, Error> {
     #[cfg(feature = "simd")]
     {
-        let level = fearless_simd::Level::new();
+        let level = crate::simd::level();
         fearless_simd::dispatch!(level, simd => {
             decode_fast_block_with::<IS_TABLE_S, true, _>(
                 src,

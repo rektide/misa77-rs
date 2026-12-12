@@ -26,6 +26,12 @@ use fearless_simd::{prelude::*, u8x16, u8x32, u32x8};
 #[cfg(feature = "alloc")]
 use crate::entropy::{CELL_SIZE, MIN_DIS, transform::delta_restore_cell_scalar};
 
+/// Use runtime detection when available, otherwise the compile-time ISA.
+#[inline]
+pub(crate) fn level() -> fearless_simd::Level {
+    fearless_simd::Level::try_detect().unwrap_or_else(fearless_simd::Level::baseline)
+}
+
 /// Copy 16 bytes using `u8x16` load/store in the active SIMD feature context.
 #[inline(always)]
 pub fn copy16<S: Simd>(simd: S, src: &[u8; 16], dst: &mut [u8; 16]) {
@@ -192,7 +198,7 @@ pub fn delta_restore_block(dst: &mut [u8], bs: usize, be: usize, strides: &[u8])
     if bs >= be {
         return;
     }
-    let level = Level::new();
+    let level = crate::simd::level();
 
     #[cfg(target_arch = "x86_64")]
     if let Some(avx2) = level.as_avx2() {
@@ -755,7 +761,7 @@ mod offset_merge {
         if off_cnt == 0 {
             return 0;
         }
-        let level = Level::new();
+        let level = crate::simd::level();
 
         #[cfg(target_arch = "x86_64")]
         if let Some(avx2) = level.as_avx2() {
@@ -1784,7 +1790,6 @@ pub use offset_merge::merge_offsets_with_scratch;
 
 #[cfg(all(feature = "alloc", target_arch = "x86_64"))]
 mod huffman_x86 {
-    use fearless_simd::Level;
 
     use crate::entropy::huffman::{
         MARKER, PAYLOAD_SPLIT, TABLE_MASK, TABLE_SIZE, decode_rounds_interleaved_body,
@@ -1843,7 +1848,7 @@ mod huffman_x86 {
         p: &mut [usize; PAYLOAD_SPLIT],
         bits: &mut [u64; PAYLOAD_SPLIT],
     ) {
-        let level = Level::new();
+        let level = crate::simd::level();
         if let Some(avx2) = level.as_avx2() {
             huffman_decode_rounds_avx2(avx2, work, payload, entries, p, bits, !TABLE_MASK, MARKER);
         } else {
@@ -1869,7 +1874,7 @@ mod huffman_x86 {
     /// Count set bits in `bytes`, using hardware `popcnt` when AVX2 is available.
     #[inline]
     pub fn popcount_bytes(bytes: &[u8]) -> usize {
-        let level = Level::new();
+        let level = crate::simd::level();
         if let Some(avx2) = level.as_avx2() {
             popcount_bytes_avx2(avx2, bytes)
         } else {
@@ -1920,7 +1925,7 @@ mod huffman_x86 {
     /// Count Entropy `N` commands (`cmd >= ENTROPY_FIRST_NEW`), using AVX2 when available.
     #[inline]
     pub fn count_new_commands(cmds: &[u8]) -> usize {
-        let level = Level::new();
+        let level = crate::simd::level();
         if let Some(avx2) = level.as_avx2() {
             count_new_commands_avx2(avx2, cmds)
         } else {
@@ -1934,7 +1939,7 @@ pub use huffman_x86::{count_new_commands, huffman_decode_rounds, popcount_bytes}
 
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
-    use fearless_simd::{Level, dispatch};
+    use fearless_simd::dispatch;
 
     use super::*;
     use crate::light::encode::{
@@ -1967,7 +1972,7 @@ mod tests {
         ];
         let mut rng = Rng(0x77_2026_1207_CAFE);
 
-        let level = Level::new();
+        let level = crate::simd::level();
         dispatch!(level, simd => {
             // Structured edge cases: exact match, wrap-around, borrow boundaries, all-zeros/all-ones.
             let edge_rows: [[u32; 16]; 4] = [
@@ -2027,7 +2032,7 @@ mod tests {
 
     #[test]
     fn lcp32_simd_matches_scalar_on_every_diff_position() {
-        let level = Level::new();
+        let level = crate::simd::level();
         dispatch!(level, simd => {
             let a = [0x5Au8; 32];
             assert_eq!(lcp32(simd, &a, &a), 32);
@@ -2047,7 +2052,7 @@ mod tests {
         use alloc::vec;
         use crate::entropy::{MAX_STRIDE, transform::delta_restore_block_scalar};
 
-        let level = Level::new();
+        let level = crate::simd::level();
         for stride in 0..=MAX_STRIDE {
             for &cell_len in &[1usize, 15, 16, 17, 31, 32, 33, 65, 4096] {
                 let bs = 32;
@@ -2084,7 +2089,7 @@ mod tests {
         use alloc::{vec, vec::Vec};
         use crate::entropy::offset::{merge_offsets_scalar, merge_tmp_len};
 
-        let level = Level::new();
+        let level = crate::simd::level();
         let cases: &[Vec<u8>] = &[
             vec![],
             vec![1; 19],
@@ -2168,7 +2173,7 @@ mod tests {
         use alloc::vec::Vec;
         use crate::entropy::transform::sub_copy_scalar;
 
-        let level = Level::new();
+        let level = crate::simd::level();
         dispatch!(level, simd => {
             for &dist in &[32usize, 33, 48, 64, 512] {
                 let out = dist + 27;

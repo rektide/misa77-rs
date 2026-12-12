@@ -220,7 +220,7 @@ fn lcp_long<K: LcpKernel>(kernel: &K, a: &[u8], b: &[u8], max_len: usize) -> usi
 pub fn encode_l5(src: &[u8], dst: &mut [u8], scratch: &mut EncodeScratch) -> Result<usize, Error> {
     #[cfg(feature = "simd")]
     {
-        let level = fearless_simd::Level::new();
+        let level = crate::simd::level();
         fearless_simd::dispatch!(level, simd => {
             encode_l5_with(src, dst, scratch, super::SimdLcp(simd))
         })

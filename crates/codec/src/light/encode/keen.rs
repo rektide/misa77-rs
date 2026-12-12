@@ -132,7 +132,7 @@ fn probe_bucket<K: LcpKernel>(
 pub fn encode_l4(src: &[u8], dst: &mut [u8], scratch: &mut EncodeScratch) -> Result<usize, Error> {
     #[cfg(feature = "simd")]
     {
-        let level = fearless_simd::Level::new();
+        let level = crate::simd::level();
         fearless_simd::dispatch!(level, simd => {
             encode_l4_with(src, dst, scratch, super::SimdLcp(simd))
         })
