@@ -3,7 +3,7 @@
 use std::{
     fs,
     hint::black_box,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -12,7 +12,8 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use misa77::{
-    DecodeConfig, Decoder, EncodeConfig, Format, Header, Level, compress_bound, decode_into, encode_container_vec, encode_into, encode_vec, entropy, heavy,
+    CONTAINER_HEADER_SIZE, DecodeConfig, Decoder, EncodeConfig, Format, HEADER_SIZE, Header, Level,
+    compress_bound, encode_container_vec, encode_into, encode_vec, entropy, heavy, io as codec_io,
     light, unwrap_container_checked,
 };
 use serde::Serialize;
@@ -54,6 +55,10 @@ enum Command {
         raw: bool,
     },
     /// Decompress a .misa77 container (or --raw library stream) to a file or stdout.
+    ///
+    /// Heavy streams from files or pipes; Entropy streams from regular files.
+    /// Piped Entropy uses a temporary copy to read the trailer first. Light buffers in RAM.
+    /// File output is atomic. Stdout may contain partial output on error.
     Decompress {
         /// Input path (- for stdin).
         input: PathBuf,
@@ -70,14 +75,17 @@ enum Command {
         #[arg(long)]
         max_output: Option<usize>,
     },
-    /// Verify a .misa77 container (or --raw stream) in memory, optionally repeated for profiling.
+    /// Verify a .misa77 container (or --raw stream) by decoding to a sink.
+    ///
+    /// Heavy streams from files or pipes; Entropy streams from regular files.
+    /// Piped Entropy uses a temporary copy to read the trailer first. Light buffers in RAM.
     Test {
         /// Input path (- for stdin).
         input: PathBuf,
         /// Input is a raw library stream without the 6-byte MSA7 container header.
         #[arg(long)]
         raw: bool,
-        /// Repeat in-memory decode N times into a reused buffer (useful for Tracy/perf).
+        /// Decode N times, rewinding files or replaying a temporary copy of piped input.
         #[arg(long, default_value = "1")]
         repeat: NonZeroU32,
         /// Maximum allowed decompressed size in bytes.
@@ -204,20 +212,31 @@ fn read_input(path: &Path) -> io::Result<Vec<u8>> {
     }
 }
 
-fn write_output(path: &Path, data: &[u8], force: bool) -> io::Result<()> {
+fn with_output(
+    path: &Path,
+    force: bool,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
     misa77::zone!("cli.write_output");
     if path == Path::new("-") {
         let mut stdout = io::stdout().lock();
-        stdout.write_all(data)?;
-        stdout.flush()?;
-        return Ok(());
+        write(&mut stdout)?;
+        return stdout.flush();
+    }
+    // Avoid decoding a large input needlessly. persist_noclobber still
+    // enforces this atomically if the destination appears during the write.
+    if !force && path.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists (use --force to overwrite)", path.display()),
+        ));
     }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(data)?;
+    write(tmp.as_file_mut())?;
     tmp.flush()?;
     if force {
         tmp.persist(path).map_err(|e| e.error)?;
@@ -225,16 +244,6 @@ fn write_output(path: &Path, data: &[u8], force: bool) -> io::Result<()> {
         tmp.persist_noclobber(path).map_err(|e| e.error)?;
     }
     Ok(())
-}
-
-fn unwrap_if_needed(bytes: &[u8], raw: bool) -> io::Result<(Header, &[u8])> {
-    if raw {
-        let hdr = Header::parse(bytes)?;
-        Ok((hdr, bytes))
-    } else {
-        let (_ch, hdr, stream) = unwrap_container_checked(bytes)?;
-        Ok((hdr, stream))
-    }
 }
 
 fn cmd_compress(
@@ -253,7 +262,7 @@ fn cmd_compress(
     } else {
         encode_container_vec(&src, cfg)?
     };
-    write_output(output, &encoded, force)
+    with_output(output, force, |w| w.write_all(&encoded))
 }
 
 fn cmd_decompress(
@@ -264,31 +273,90 @@ fn cmd_decompress(
     max_output: Option<usize>,
 ) -> io::Result<()> {
     misa77::zone!("cli.decompress");
-    let src = read_input(input)?;
-    let (hdr, stream) = unwrap_if_needed(&src, raw)?;
-    let cfg = DecodeConfig {
-        max_output_size: max_output,
-    };
-    let n = cfg.checked_len(hdr)?;
-    let mut dst = vec![0u8; n];
-    let written = decode_into(stream, &mut dst)?;
-    debug_assert_eq!(written, n);
-    write_output(output, &dst[..written], force)
+    with_output(output, force, |w| decode_input(input, w, raw, 1, max_output))
 }
 
 fn cmd_test(input: &Path, raw: bool, repeat: u32, max_output: Option<usize>) -> io::Result<()> {
     misa77::zone!("cli.test");
-    let src = read_input(input)?;
-    let (hdr, stream) = unwrap_if_needed(&src, raw)?;
+    decode_input(input, &mut io::sink(), raw, repeat, max_output)
+}
+
+fn decode_input(
+    input: &Path,
+    w: &mut dyn Write,
+    raw: bool,
+    repeat: u32,
+    max_output: Option<usize>,
+) -> io::Result<()> {
     let cfg = DecodeConfig {
         max_output_size: max_output,
     };
-    let n = cfg.checked_len(hdr)?;
-    let mut dst = vec![0u8; n];
-    let mut decoder = Decoder::new();
-    for _ in 0..repeat {
-        let written = decoder.decode_into(stream, &mut dst)?;
-        black_box(written);
+    if input == Path::new("-") {
+        return decode_pipe(io::stdin().lock(), w, raw, repeat, cfg);
+    }
+    let file = fs::File::open(input)?;
+    if file.metadata()?.is_file() {
+        decode_file(file, w, raw, repeat, cfg)
+    } else {
+        // A named pipe or /dev/fd path need not be seekable.
+        decode_pipe(file, w, raw, repeat, cfg)
+    }
+}
+
+fn decode_pipe(
+    mut r: impl Read,
+    w: &mut dyn Write,
+    raw: bool,
+    repeat: u32,
+    cfg: DecodeConfig,
+) -> io::Result<()> {
+    // Inspect only the fixed header before deciding whether playback needs
+    // random access. Reject an over-limit stream without spooling the body.
+    let mut prefix = [0; CONTAINER_HEADER_SIZE + HEADER_SIZE];
+    let prefix = if raw {
+        &mut prefix[..HEADER_SIZE]
+    } else {
+        &mut prefix[..]
+    };
+    r.read_exact(prefix)?;
+    let hdr = if raw {
+        Header::parse(prefix)?
+    } else {
+        unwrap_container_checked(prefix)?.1
+    };
+    cfg.check_output_limit(hdr)?;
+    let mut input = (&prefix[..]).chain(r);
+    if repeat > 1 || (hdr.format == Format::Entropy && !hdr.is_small()) {
+        let mut replay = tempfile::spooled_tempfile(512 * 1024);
+        io::copy(&mut input, &mut replay)?;
+        replay.rewind()?;
+        return decode_file(replay, w, raw, repeat, cfg);
+    }
+    if raw {
+        codec_io::decode_reader(input, w, cfg)?;
+    } else {
+        codec_io::decode_container_reader(input, w, cfg)?;
+    }
+    Ok(())
+}
+
+fn decode_file(
+    mut file: impl Read + Seek,
+    w: &mut dyn Write,
+    raw: bool,
+    repeat: u32,
+    cfg: DecodeConfig,
+) -> io::Result<()> {
+    for pass in 0..repeat {
+        if pass != 0 {
+            file.rewind()?;
+        }
+        let n = if raw {
+            codec_io::decode_seekable(&mut file, &mut *w, cfg)?
+        } else {
+            codec_io::decode_container_seekable(&mut file, &mut *w, cfg)?
+        };
+        black_box(n);
     }
     Ok(())
 }
