@@ -756,7 +756,7 @@ fn dispatch_prefix_group(
     }
     #[cfg(not(feature = "simd"))]
     {
-        let _ = token;
+        let () = token;
         decode_prefix_group_with(src, dst, front, back, out, loop_limit, ScalarCopy)
     }
 }
@@ -779,7 +779,7 @@ fn dispatch_main_short(
     }
     #[cfg(not(feature = "simd"))]
     {
-        let _ = token;
+        let () = token;
         decode_main_short_with(src, dst, front, back, out, loop_limit, ScalarCopy)
     }
 }
@@ -802,7 +802,7 @@ fn dispatch_main_ext(
     }
     #[cfg(not(feature = "simd"))]
     {
-        let _ = token;
+        let () = token;
         decode_main_ext_with(src, dst, front, back, out, loop_limit, ScalarCopy)
     }
 }
