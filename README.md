@@ -13,14 +13,14 @@ Pinned upstream reference: **`welcome-to-the-sunny-side/misa77` at `8abad1d7ef6b
 - **Pure safe Rust (`#![forbid(unsafe_code)]`)**: Zero `unsafe` across the entire codec, including runtime-dispatched AVX2/SSE2/NEON SIMD via `fearless_simd = "=1.2.0"`.
 - **Sans-IO & `#![no_std]` core**:
   - `--no-default-features`: zero external dependencies and zero heap allocation for header/container inspection, `compress_bound`, Light/Heavy slice-to-slice decoding (`decode_into`), and zero-allocation incremental `heavy::BlockState` decoding.
-  - `--no-default-features --features alloc`: full 9-level encode, 3-format decode with reusable `Encoder`/`Decoder` workspaces, and owning shift-window `heavy::StreamDecoder`, still `#![no_std]`.
-  - Default `std`: adds thin `misa77::io` (`Read`/`Write`, streaming Heavy in bounded RAM) helpers and `From<Error> for io::Error`.
+  - `--no-default-features --features alloc`: full 9-level encode, 3-format decode with reusable `Encoder`/`Decoder` workspaces, and owning `heavy::StreamDecoder` and `entropy::StreamDecoder`, still `#![no_std]`.
+  - Default `std`: adds `misa77::io` helpers for [streaming Heavy and seekable Entropy](doc/streaming/README.md) and `From<Error> for io::Error`.
 - **Complete 9/9 level parity & byte-identical output**:
   - Decodes Light (`0x00`), Heavy (`0x01` Codebook A, `0x05` Codebook S), and Entropy (`0x02`, modes `0..=4`, 12-way 11-bit Huffman, SUB, DELTA strides `0..=32`).
   - Encodes all nine public levels: Light **L1** (`blitz`), **L2** (`swift`), **L3** (`loose`, default), **L4** (`keen`), **L5** (`optimal`); Heavy **L6** (`heavy_optimal`); Entropy **L11** (`entropy_fast`), **L12** (`entropy_mid`), **L13** (`entropy_optimal`).
   - Produces **100% byte-for-byte identical** streams to upstream C++ `8abad1d` across all standard and Silesia test files on L1–L5, L11–L13, and every multi-kilobyte L6 input (2 bytes smaller on 256-byte `ramp256`, avoiding C++'s offset-0 sentinel collision).
 - **Competitive with (and often faster than) C++**: Under `#![forbid(unsafe_code)]`, `--features simd` hits **93–101% of hand-written C++ AVX2 assembly** across Light/Heavy decode (including **93.4%** on high-literal Silesia `sao` and up to **28.8 GB/s** Light / **42.3 GB/s** Heavy), **113–230% of C++ `MISA77_ASM=OFF`** (**70–81% of `ASM=ON`**) on Entropy decode, and **beats C++ `ASM=ON`** on L3 (**+6–16%**), L6 (**+20–45%**), L11 (all 4 built-in fixtures + Silesia `sao`), and L13 (`xml`, `rep1m`, `incomp1m`) encode.
-- **Permanent semantic oracles & strict API docs**: Every optimized or SIMD decoder/kernel retains its exact scalar oracle for differential unit testing (`138` workspace tests, `1,296` bidirectional 9-level C++ ↔ Rust interop checks), and `crates/codec` enforces `#![deny(missing_docs)]` with `RUSTDOCFLAGS='-D rustdoc::all'` clean across all feature tiers and explicit upstream-parity callouts.
+- **Permanent semantic oracles & strict API docs**: Every optimized or SIMD decoder/kernel retains its exact scalar oracle for differential unit testing (`1,296` bidirectional 9-level C++ ↔ Rust interop checks), and `crates/codec` enforces `#![deny(missing_docs)]` with `RUSTDOCFLAGS='-D rustdoc::all'` clean across all feature tiers and explicit upstream-parity callouts.
 
 ## Workspace Crates & Features
 
@@ -81,6 +81,11 @@ target/release/misa77 decompress input.misa77 -o restored.bin
 ```
 
 Pass `--raw` to operate on raw library streams without the 6-byte `MSA7` header, `-f` to overwrite an existing output path, or `-` for stdin/stdout.
+
+`decompress` and `test` automatically stream Heavy and Entropy files. Heavy can also
+decode directly from a pipe. Piped Entropy needs the trailer first, so the CLI
+spools the compressed input, spilling to a temporary file above 512 KiB. Light
+uses whole buffers. See [streaming, limits and atomic output](doc/streaming/README.md).
 
 ---
 
@@ -252,6 +257,7 @@ cargo nextest run --workspace --release --features misa77/simd
 | [Codec walkthrough](design/port/codec0.gpt62a.md) | Step-by-step trace of Light, Heavy, and Entropy wire formats, the nine encoders, and Fearless SIMD invariants |
 | [Workspace & profiling spine](design/architecture/workspace0.md) | Sans-IO crate decomposition, feature matrix, and day-one perf/Tracy/oracle architecture |
 | [BlockState sans-IO ADR](design/architecture/blockstate-adr0.md) | Architecture Decision Record evaluating incremental Heavy/Entropy `BlockState` and `StreamDecoder`/`StreamEncoder` APIs |
+| [Differential fuzz design](design/quality/fuzz-targets0.gpt62a.md) | Proposed five-target fuzz suite, seed inventory, resource bounds, and smoke gate |
 | [Beads issue catalog](.beads/issues.jsonl) | Semantic ticket & epic roadmap (`m77r-core`, `m77r-decode-*`, `m77r-encode-*`, `m77r-quality`) |
 
 ## License
