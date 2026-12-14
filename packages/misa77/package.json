@@ -1,0 +1,45 @@
+{
+  "name": "misa77",
+  "version": "0.1.0",
+  "description": "Fast, safe WebAssembly compression and decompression for the misa77 0.9.0 format (all 9 levels, Light/Heavy/Entropy, optional MSA7 container, +simd128).",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rektide/misa77-rs.git",
+    "directory": "packages/misa77"
+  },
+  "keywords": [
+    "misa77",
+    "compression",
+    "decompression",
+    "lossless",
+    "wasm",
+    "webassembly",
+    "simd"
+  ],
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "node": "./src/node.js",
+      "default": "./src/index.js"
+    },
+    "./wasm": "./dist/misa77_wasm_bg.wasm",
+    "./package.json": "./package.json"
+  },
+  "types": "./src/index.d.ts",
+  "files": [
+    "src/",
+    "dist/misa77_wasm.js",
+    "dist/misa77_wasm_bg.wasm",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/misa77.test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

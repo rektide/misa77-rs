@@ -2,6 +2,9 @@
 # Rust / Cargo build outputs
 /target/
 
+# Generated WebAssembly / npm distribution artifacts
+/packages/misa77/dist/
+
 # Isolated worker jj workspaces
 /.worktrees/
 
