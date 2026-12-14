@@ -1,0 +1,20 @@
+[package]
+name = "misa77-component"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Zero-import WebAssembly Component (WIT: rektide:misa77) over misa77."
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["simd"]
+simd = ["misa77/simd"]
+
+[dependencies]
+misa77 = { workspace = true, features = ["alloc"] }
+wit-bindgen = { workspace = true }

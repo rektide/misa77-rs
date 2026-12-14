@@ -1,0 +1,20 @@
+[package]
+name = "misa77-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "WebAssembly (wasm-bindgen) bindings backing the misa77 npm package."
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["simd"]
+simd = ["misa77/simd"]
+
+[dependencies]
+misa77 = { workspace = true, features = ["alloc"] }
+wasm-bindgen = { workspace = true }

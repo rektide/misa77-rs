@@ -1,0 +1,137 @@
+package rektide:misa77@0.1.0;
+
+interface types {
+  /// Wire format encoded in the 8-byte stream header flags byte.
+  enum format {
+    light,
+    heavy-a,
+    heavy-s,
+    entropy,
+  }
+
+  /// Public misa77 0.9.0 compression levels.
+  enum level {
+    l1,
+    l2,
+    l3,
+    l4,
+    l5,
+    l6,
+    l11,
+    l12,
+    l13,
+  }
+
+  /// Container header framing to emit on compress or expect on decompress/inspect.
+  /// Pass `none` for raw library streams (no container header).
+  enum header-format {
+    msa7,
+  }
+
+  /// Parsed 6-byte `.misa77` (`MSA7`) container header metadata.
+  record container-info {
+    version: u8,
+    %flags: u8,
+  }
+
+  /// Parsed stream metadata (plus container metadata when `header` is `some(msa7)`).
+  record stream-info {
+    uncompressed-len: u64,
+    format: format,
+    is-small: bool,
+    container: option<container-info>,
+  }
+
+  /// Options for compression.
+  record compress-options {
+    /// Compression level (defaults to `l3` when `none`).
+    level: option<level>,
+    /// Container header to emit (`none` = raw stream, `some(msa7)` = `.misa77` container).
+    header: option<header-format>,
+  }
+
+  /// Options for decompression.
+  record decompress-options {
+    /// Expected container header (`none` = raw stream, `some(msa7)` = `.misa77` container).
+    header: option<header-format>,
+    /// Optional pre-allocation cap on declared uncompressed output bytes.
+    max-output-size: option<u64>,
+  }
+
+  /// Options for header inspection.
+  record inspect-options {
+    /// Expected container header (`none` = raw stream, `some(msa7)` = `.misa77` container).
+    header: option<header-format>,
+  }
+
+  /// Machine-readable error classification matching `misa77::Error`.
+  enum error-code {
+    input-too-short,
+    invalid-magic,
+    unsupported-container-version,
+    invalid-container-flags,
+    container-format-mismatch,
+    invalid-flags,
+    invalid-entropy-trailer,
+    uncompressed-size-too-large,
+    output-limit-exceeded,
+    block-too-large,
+    output-buffer-too-small,
+    trailing-input,
+    invalid-level,
+    unsupported-level,
+    source-too-large,
+    unsupported-format,
+    corrupt,
+    unknown,
+  }
+
+  /// Structured codec error.
+  record codec-error {
+    code: error-code,
+    message: string,
+  }
+}
+
+interface codec {
+  use types.{
+    codec-error,
+    compress-options,
+    decompress-options,
+    header-format,
+    inspect-options,
+    level,
+    stream-info,
+  };
+
+  /// Compress `input` into a raw stream (`header: none`) or `.misa77` container (`header: some(msa7)`).
+  compress: func(input: list<u8>, options: compress-options) -> result<list<u8>, codec-error>;
+
+  /// Decompress a raw stream (`header: none`) or `.misa77` container (`header: some(msa7)`).
+  decompress: func(input: list<u8>, options: decompress-options) -> result<list<u8>, codec-error>;
+
+  /// Inspect stream metadata without decoding the payload.
+  inspect: func(input: list<u8>, options: inspect-options) -> result<stream-info, codec-error>;
+
+  /// Reusable encoder workspace retaining hash tables and scratch across calls.
+  resource encoder {
+    constructor(options: compress-options);
+    level: func() -> level;
+    set-level: func(level: level);
+    header: func() -> option<header-format>;
+    set-header: func(header: option<header-format>);
+    compress: func(input: list<u8>) -> result<list<u8>, codec-error>;
+  }
+
+  /// Reusable decoder workspace retaining Entropy scratch across calls.
+  resource decoder {
+    constructor(options: decompress-options);
+    decompress: func(input: list<u8>) -> result<list<u8>, codec-error>;
+    decompress-with: func(input: list<u8>, options: decompress-options) -> result<list<u8>, codec-error>;
+  }
+}
+
+world misa77 {
+  export types;
+  export codec;
+}
