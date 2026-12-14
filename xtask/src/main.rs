@@ -6,10 +6,13 @@
 //! - `tracy`: capture localhost Tracy 0.15.0 traces and print `tracy-csvexport` summary
 //! - `compare-cpp`: paired warm-memory or tmpfs CLI comparison against C++ ASM=ON & ASM=OFF
 //! - `comparison-report`: verified warm-memory Silesia scorecard and regression comparison
+//! - `wasm`: build and verify the npm WASM bundle and `rektide:misa77` WIT component
+//! - `release`: local `rolling-plz` release workflow (`check`, `prepare`, `publish`)
 
 mod fuzz;
 mod oracle;
 mod profiling;
+mod release;
 mod wasm;
 
 use std::{
@@ -136,6 +139,11 @@ enum Task {
     Wasm {
         #[command(subcommand)]
         action: wasm::WasmAction,
+    },
+    /// Local release workflow backed by `rolling-plz` (check, prepare, publish).
+    Release {
+        #[command(subcommand)]
+        action: release::ReleaseCmd,
     },
 }
 
@@ -321,6 +329,7 @@ fn main() -> Result<()> {
         }
         Task::ComparisonReport(options) => oracle::comparison_report::run(&sh, &target, options),
         Task::Wasm { action } => wasm::run(&sh, workspace, &target, &meta, action),
+        Task::Release { action } => release::run(&sh, workspace, &target, &meta, action),
     }
 }
 

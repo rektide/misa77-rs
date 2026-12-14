@@ -1,7 +1,25 @@
 [workspace]
 release = false # Opt in only the public crates below.
-git_tag_enable = false
-git_release_enable = false
+features_always_increment_minor = true
+semver_check = true
+repo_url = "https://github.com/rektide/misa77-rs"
+
+[changelog]
+commit_parsers = [
+    { message = "^(Record .* in beads export|Sync Beads catalog\\b|Export .*Beads ticket catalog)", skip = true },
+    { message = "^(Prepare|Release)\\b.*\\brelease\\b", skip = true },
+    { message = "^(chore|release)(\\(release\\))?:", skip = true },
+    { message = "^Update .*changelogs?\\b", skip = true },
+    { message = "^(feat|Add\\b|Expose\\b|Support\\b|Stream\\b)", group = "Added" },
+    { message = "^(fix|Fix\\b|Cap\\b|Prevent\\b)", group = "Fixed" },
+    { message = "^(perf|Estimate\\b|Warm\\b|Share\\b|Optimize\\b|Speed\\b|Eliminate\\b)", group = "Performance" },
+    { message = "^(changed|Change\\b|Make\\b|Use\\b|Polish\\b|Relax\\b|Enable\\b|Switch\\b|Update\\b|Refresh\\b|Keep\\b|Package\\b|Configure\\b|Ship\\b|Enforce\\b|Extend\\b|Overhaul\\b)", group = "Changed" },
+    { message = "^(deprecated|Deprecate\\b)", group = "Deprecated" },
+    { message = "^(removed|Remove\\b|Drop\\b)", group = "Removed" },
+    { message = "^(security|Security\\b)", group = "Security" },
+    { message = "^(doc|docs|Explain\\b|Document\\b)", group = "Documentation" },
+    { message = ".*", group = "Other" },
+]
 
 [[package]]
 name = "misa77-rs"

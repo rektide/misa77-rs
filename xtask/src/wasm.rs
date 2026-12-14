@@ -86,7 +86,7 @@ fn workspace_version(meta: &Value) -> Result<String> {
     bail!("misa77-rs package not found in cargo metadata")
 }
 
-fn check_or_sync_versions(workspace: &Path, version: &str, sync: bool) -> Result<()> {
+pub(crate) fn check_or_sync_versions(workspace: &Path, version: &str, sync: bool) -> Result<()> {
     // 1. packages/misa77/package.json
     let pkg_json_path = workspace.join("packages/misa77/package.json");
     let pkg_json_text = fs::read_to_string(&pkg_json_path)
