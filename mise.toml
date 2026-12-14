@@ -1,0 +1,4 @@
+[tools]
+# Bytecode Alliance wasm-pkg-tools (`wkg`) for publishing the WIT component
+# to wa.dev and OCI registries (e.g. ghcr.io).
+"github:bytecodealliance/wasm-pkg-tools" = { version = "latest", rename_exe = "wkg" }
