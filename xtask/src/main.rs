@@ -10,6 +10,7 @@
 mod fuzz;
 mod oracle;
 mod profiling;
+mod wasm;
 
 use std::{
     ffi::OsString,
@@ -131,6 +132,11 @@ enum Task {
     },
     /// Compare Rust and pinned C++ encode/decode throughput on verified Silesia files.
     ComparisonReport(oracle::comparison_report::Options),
+    /// Build and test the npm WASM bundle and `rektide:misa77` WIT component locally.
+    Wasm {
+        #[command(subcommand)]
+        action: wasm::WasmAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -314,6 +320,7 @@ fn main() -> Result<()> {
             )
         }
         Task::ComparisonReport(options) => oracle::comparison_report::run(&sh, &target, options),
+        Task::Wasm { action } => wasm::run(&sh, workspace, &target, &meta, action),
     }
 }
 
