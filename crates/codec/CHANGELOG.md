@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
 ### Added
 
 - WebAssembly (`wasm32-unknown-unknown`, `+simd128`) bindings and ecosystem packaging alongside the Rust workspace: `misa77` npm package (`packages/misa77`) and zero-import `rektide:misa77` WIT component (`crates/component`), plus local `cargo xtask wasm` and `cargo xtask release` workflows.
