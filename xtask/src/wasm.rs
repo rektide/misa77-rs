@@ -91,17 +91,22 @@ pub(crate) fn check_or_sync_versions(workspace: &Path, version: &str, sync: bool
     let pkg_json_path = workspace.join("packages/misa77/package.json");
     let pkg_json_text = fs::read_to_string(&pkg_json_path)
         .with_context(|| format!("failed reading {}", pkg_json_path.display()))?;
-    let mut pkg_json: Value = serde_json::from_str(&pkg_json_text)?;
+    let pkg_json: Value = serde_json::from_str(&pkg_json_text)?;
     let npm_version = pkg_json["version"]
         .as_str()
         .context("packages/misa77/package.json missing version")?
         .to_owned();
     if npm_version != version {
         if sync {
-            pkg_json["version"] = Value::String(version.to_string());
-            let mut formatted = serde_json::to_string_pretty(&pkg_json)?;
-            formatted.push('\n');
-            fs::write(&pkg_json_path, formatted)?;
+            let needle = format!("\"version\": \"{npm_version}\"");
+            let replacement = format!("\"version\": \"{version}\"");
+            ensure!(
+                pkg_json_text.contains(&needle),
+                "could not locate `{needle}` in {}",
+                pkg_json_path.display()
+            );
+            let updated = pkg_json_text.replacen(&needle, &replacement, 1);
+            fs::write(&pkg_json_path, updated)?;
             println!("Synced packages/misa77/package.json version: {npm_version} -> {version}");
         } else {
             bail!(
