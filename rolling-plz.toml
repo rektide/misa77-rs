@@ -1,5 +1,6 @@
 [workspace]
 release = false # Opt in only the public crates below.
+changelog_update = false
 features_always_increment_minor = true
 semver_check = true
 repo_url = "https://github.com/rektide/misa77-rs"
@@ -24,9 +25,11 @@ commit_parsers = [
 [[package]]
 name = "misa77-rs"
 release = true
+changelog_update = true
 version_group = "misa77-rs"
 
 [[package]]
 name = "misa77-cli"
 release = true
+changelog_update = true
 version_group = "misa77-rs"
