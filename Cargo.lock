@@ -462,7 +462,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "misa77-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "misa77-rs",
@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "misa77-component"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "misa77-rs",
  "wit-bindgen",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "misa77-rs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "fearless_simd",
@@ -493,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "misa77-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "misa77-rs",
  "wasm-bindgen",
@@ -1105,7 +1105,7 @@ checksum = "32ac00cd3f8ec9c1d33fb3e7958a82df6989c42d747bd326c822b1d625283547"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",

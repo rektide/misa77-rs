@@ -1,4 +1,4 @@
-package rektide:misa77@0.1.0;
+package rektide:misa77@0.2.0;
 
 interface types {
   /// Wire format encoded in the 8-byte stream header flags byte.
